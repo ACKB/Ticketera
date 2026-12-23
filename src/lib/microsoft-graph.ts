@@ -84,7 +84,7 @@ export function isGraphConfigured(): boolean {
   return getGraphConfig() !== null;
 }
 
-async function getAccessToken(config: GraphConfig): Promise<string> {
+export async function getAccessToken(config: GraphConfig): Promise<string> {
   const url = `https://login.microsoftonline.com/${encodeURIComponent(config.tenantId)}/oauth2/v2.0/token`;
   const params = new URLSearchParams({
     client_id: config.clientId,

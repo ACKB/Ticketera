@@ -376,6 +376,9 @@ create table if not exists public.ticket_attachments (
   uploaded_by uuid not null references public.users(id) on delete restrict,
   file_name text not null,
   storage_path text not null,
+  storage_provider text not null default 'onedrive' check (storage_provider in ('onedrive', 'supabase', 'r2')),
+  external_item_id text,
+  web_url text,
   mime_type text,
   size_bytes bigint check (size_bytes >= 0),
   extracted_text text not null default '',
@@ -384,6 +387,7 @@ create table if not exists public.ticket_attachments (
 );
 
 create index if not exists idx_ticket_attachments_ticket on public.ticket_attachments(ticket_id);
+create index if not exists idx_ticket_attachments_provider_external on public.ticket_attachments(storage_provider, external_item_id) where external_item_id is not null;
 create index if not exists idx_ticket_attachments_search_vector_gin on public.ticket_attachments using gin(search_vector);
 
 create or replace function public.update_ticket_attachments_search_vector()
