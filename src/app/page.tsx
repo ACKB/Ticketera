@@ -11,6 +11,7 @@ import {
   Sparkles,
   ExternalLink,
   AlertCircle,
+  ArrowLeft,
 } from 'lucide-react';
 
 interface InboxTicket {
@@ -103,6 +104,7 @@ const INITIAL_TICKETS: InboxTicket[] = [
 export default function InboxPage() {
   const [tickets, setTickets] = useState<InboxTicket[]>(INITIAL_TICKETS);
   const [selectedId, setSelectedId] = useState<string>(INITIAL_TICKETS[0].id);
+  const [mobileChatOpen, setMobileChatOpen] = useState<boolean>(false);
   const [orgFilter, setOrgFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState('');
@@ -147,7 +149,11 @@ export default function InboxPage() {
     <AppShell>
       <div className="flex h-full overflow-hidden">
         {/* Left: Ticket List (Linear/Freshdesk style) */}
-        <section className="w-full lg:w-[360px] border-r border-[var(--border)] bg-[var(--surface)] flex flex-col shrink-0">
+        <section
+          className={`${
+            mobileChatOpen ? 'hidden lg:flex' : 'flex'
+          } w-full lg:w-[360px] border-r border-[var(--border)] bg-[var(--surface)] flex-col shrink-0`}
+        >
           <div className="p-3 border-b border-[var(--border)] space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h1 className="font-semibold text-sm">Bandeja Activa</h1>
@@ -180,7 +186,10 @@ export default function InboxPage() {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setSelectedId(t.id)}
+                  onClick={() => {
+                    setSelectedId(t.id);
+                    setMobileChatOpen(true);
+                  }}
                   className={`w-full text-left p-3.5 transition-colors hover:bg-[var(--surface-muted)]/70 ${
                     isSelected ? 'bg-indigo-600/5 border-l-2 border-l-indigo-600' : ''
                   }`}
@@ -226,19 +235,33 @@ export default function InboxPage() {
 
         {/* Right: Chat Split-View (WhatsApp Web / Intercom style) */}
         {activeTicket ? (
-          <section className="hidden lg:flex flex-1 flex-col min-w-0 bg-[var(--bg)]">
-            <header className="h-14 px-5 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                    {activeTicket.code}
-                  </span>
-                  <h2 className="font-semibold text-sm truncate">
-                    {activeTicket.title}
-                  </h2>
-                </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
-                  {activeTicket.org} · Asignado a {activeTicket.consultant}
+          <section
+            className={`${
+              mobileChatOpen ? 'flex' : 'hidden lg:flex'
+            } flex-1 flex-col min-w-0 bg-[var(--bg)]`}
+          >
+            <header className="h-14 px-3 md:px-5 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setMobileChatOpen(false)}
+                  aria-label="Volver a la bandeja"
+                  className="lg:hidden p-1.5 rounded-md hover:bg-[var(--surface-muted)] shrink-0"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                      {activeTicket.code}
+                    </span>
+                    <h2 className="font-semibold text-sm truncate">
+                      {activeTicket.title}
+                    </h2>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate">
+                    {activeTicket.org} · Asignado a {activeTicket.consultant}
+                  </div>
                 </div>
               </div>
 
