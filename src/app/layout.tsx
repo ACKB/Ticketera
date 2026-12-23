@@ -23,7 +23,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="es">
-      <body className="antialiased min-h-screen bg-[var(--bg)] text-[var(--text)]">
+      <body className="antialiased overflow-hidden overscroll-none bg-[var(--bg)] text-[var(--text)]">
         <PwaRegister />
         {children}
       </body>
