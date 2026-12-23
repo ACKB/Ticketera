@@ -25,7 +25,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-56 md:flex-col border-r border-[var(--border)] bg-[var(--surface)] shrink-0">
         <div className="flex items-center gap-2.5 px-4 h-14 border-b border-[var(--border)]">
