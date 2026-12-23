@@ -10,6 +10,7 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react';
+import { PushButton } from '@/components/PushButton';
 
 const NAV_ITEMS = [
   { href: '/', label: 'Bandeja', icon: Inbox },
@@ -60,7 +61,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="p-3 border-t border-[var(--border)]">
+        <div className="p-3 border-t border-[var(--border)] space-y-2">
+          <PushButton />
           <div className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg bg-[var(--surface-muted)]">
             <div className="h-7 w-7 rounded-full bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center">
               AG

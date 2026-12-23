@@ -21,9 +21,68 @@ function fmt(amount: number, currency: string) {
   return new Intl.NumberFormat(locale, { style: 'currency', currency }).format(amount);
 }
 
+function escapeCsvCell(value: string | number): string {
+  const str = String(value);
+  if (/[",\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
+  const lines = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((r) => r.map(escapeCsvCell).join(',')),
+  ];
+  // UTF-8 BOM para que Excel abra acentos y símbolos de moneda correctamente
+  const csvContent = '\uFEFF' + lines.join('\r\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
 export default function ReportsPage() {
   const [tab, setTab] = useState<'client' | 'internal'>('client');
   const [month, setMonth] = useState('2026-12');
+
+  const handleExportCsv = () => {
+    if (tab === 'client') {
+      downloadCsv(
+        `ticketera-cliente-${month}.csv`,
+        ['Ticket', 'Cartera', 'Descripción', 'Módulo', 'Horas aprobadas', 'Moneda', 'Tarifa/h', 'Total'],
+        CLIENT_ROWS.map((r) => [
+          r.code,
+          r.org,
+          r.title,
+          r.module,
+          r.billableHours.toFixed(1),
+          r.currency,
+          r.rate,
+          (r.billableHours * r.rate).toFixed(2),
+        ])
+      );
+    } else {
+      downloadCsv(
+        `ticketera-interno-consultores-${month}.csv`,
+        ['Consultor', 'Módulo', 'Tickets', 'Horas reales', 'Moneda', 'Tarifa/h', 'Pago estimado'],
+        CONSULTANT_ROWS.map((c) => [
+          c.name,
+          c.module,
+          c.tickets,
+          c.realHours.toFixed(1),
+          c.currency,
+          c.hourlyRate,
+          (c.realHours * c.hourlyRate).toFixed(2),
+        ])
+      );
+    }
+  };
 
   return (
     <AppShell>
@@ -42,11 +101,12 @@ export default function ReportsPage() {
             />
             <button
               type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border)] hover:bg-[var(--surface-muted)]"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors"
             >
               <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Exportar</span>
+              <span className="hidden sm:inline">Exportar CSV/Excel</span>
+              <span className="sm:hidden">CSV</span>
             </button>
           </div>
         </header>
