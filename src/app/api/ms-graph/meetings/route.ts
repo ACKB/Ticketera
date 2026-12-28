@@ -1,11 +1,38 @@
 import { NextResponse } from 'next/server';
 import { createTeamsMeeting, isGraphConfigured } from '@/lib/microsoft-graph';
+import {
+  createGoogleMeetEvent,
+  createSimulatedMeeting,
+  getMeetingProvider,
+  isGoogleCalendarConfigured,
+} from '@/lib/google-calendar';
 
 export async function GET() {
-  return NextResponse.json({
-    configured: isGraphConfigured(),
-    mode: isGraphConfigured() ? 'live' : 'simulated',
-  });
+  try {
+    const provider = getMeetingProvider();
+    const googleConfigured = isGoogleCalendarConfigured();
+    const teamsConfigured = isGraphConfigured();
+    const configured =
+      provider === 'google'
+        ? googleConfigured
+        : provider === 'teams'
+        ? teamsConfigured
+        : false;
+
+    return NextResponse.json({
+      provider,
+      configured,
+      mode: configured ? 'live' : 'simulated',
+      providers: {
+        google: { configured: googleConfigured },
+        teams: { configured: teamsConfigured },
+        simulated: { configured: true },
+      },
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Invalid MEETING_PROVIDER';
+    return NextResponse.json({ error: message }, { status: 400 });
+  }
 }
 
 export async function POST(req: Request) {
@@ -28,8 +55,49 @@ export async function POST(req: Request) {
     ? body.attendeeEmails.filter((e: unknown): e is string => typeof e === 'string' && e.includes('@'))
     : [];
 
+  let provider;
   try {
-    const meeting = await createTeamsMeeting({
+    provider = getMeetingProvider(
+      typeof body?.provider === 'string' ? body.provider : undefined
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Invalid MEETING_PROVIDER';
+    return NextResponse.json({ ok: false, error: message }, { status: 400 });
+  }
+
+  try {
+    if (provider === 'google') {
+      const meeting = await createGoogleMeetEvent({
+        ticketId,
+        ticketCode,
+        subject,
+        startUtc,
+        endUtc,
+        attendeeEmails,
+        description: typeof body?.description === 'string' ? body.description : undefined,
+        calendarId: typeof body?.calendarId === 'string' ? body.calendarId : undefined,
+        accessToken: typeof body?.googleAccessToken === 'string' ? body.googleAccessToken : undefined,
+      });
+      return NextResponse.json({ ok: true, provider, meeting });
+    }
+
+    if (provider === 'simulated') {
+      const meeting = createSimulatedMeeting(
+        {
+          ticketId,
+          ticketCode,
+          subject,
+          startUtc,
+          endUtc,
+          attendeeEmails,
+          description: typeof body?.description === 'string' ? body.description : undefined,
+        },
+        'simulated'
+      );
+      return NextResponse.json({ ok: true, provider, meeting });
+    }
+
+    const teamsMeeting = await createTeamsMeeting({
       ticketId,
       ticketCode,
       subject,
@@ -41,10 +109,14 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       ok: true,
-      meeting,
+      provider: 'teams',
+      meeting: {
+        ...teamsMeeting,
+        provider: 'teams',
+      },
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Error creating Teams meeting';
+    const message = err instanceof Error ? err.message : 'Error creating meeting';
     return NextResponse.json({ ok: false, error: message }, { status: 502 });
   }
 }
