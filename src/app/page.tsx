@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { FileViewerModal, type ChatAttachment } from '@/components/FileViewerModal';
 import { authFetch, type ClientUserProfile } from '@/lib/auth-client';
+import { getSupabaseBrowserClient } from '@/lib/supabase';
 import {
   Search,
   Send,
@@ -100,6 +101,8 @@ export default function InboxPage() {
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [viewerFile, setViewerFile] = useState<ChatAttachment | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -203,9 +206,30 @@ export default function InboxPage() {
     }
   };
 
+  const resolveMimeType = (file: File): string => {
+    if (file.type && file.type.trim()) return file.type;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.csv')) return 'text/csv';
+    if (lower.endsWith('.json')) return 'application/json';
+    if (lower.endsWith('.xml')) return 'application/xml';
+    if (/\.(txt|sql|abap|ts|tsx|js|jsx|py|sh|yml|yaml|env|log)$/.test(lower)) return 'text/plain';
+    return 'application/octet-stream';
+  };
+
+  const isTextPreviewable = (name: string, mime: string): boolean =>
+    mime.startsWith('text/') ||
+    mime.includes('json') ||
+    mime.includes('xml') ||
+    /\.(ts|tsx|js|jsx|py|sql|abap|sh|md|markdown|csv|txt|json|yml|yaml|env|log)$/i.test(name);
+
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     if (files.length === 0 || !activeTicket) return;
+
+    setUploading(true);
+    setUploadError(null);
     const uploaded: Array<
       ChatAttachment & {
         storageProvider?: string;
@@ -215,28 +239,95 @@ export default function InboxPage() {
       }
     > = [];
 
-    for (const f of files) {
-      const fd = new FormData();
-      fd.append('file', f);
-      fd.append('org', activeTicket.org);
-      fd.append('ticketNumber', activeTicket.code);
-      const upRes = await fetch('/api/attachments/upload', { method: 'POST', body: fd });
-      const upData = await upRes.json().catch(() => null);
-      uploaded.push({
-        id: `att-${Date.now()}`,
-        name: f.name,
-        size: f.size,
-        type: f.type || 'application/octet-stream',
-        url: upData?.upload?.webUrl || URL.createObjectURL(f),
-        storageProvider: upData?.upload?.storageProvider || 'onedrive',
-        storagePath: upData?.upload?.storagePath,
-        externalItemId: upData?.upload?.externalItemId,
-        webUrl: upData?.upload?.webUrl,
-      });
-    }
+    try {
+      const supabase = getSupabaseBrowserClient();
+      for (const f of files) {
+        const mimeType = resolveMimeType(f);
+        let textContent: string | undefined;
+        if (isTextPreviewable(f.name, mimeType) && f.size <= 100_000) {
+          textContent = await f.text().catch(() => undefined);
+        }
 
-    await handleSend(uploaded);
-    e.target.value = '';
+        const signRes = await authFetch('/api/attachments/sign-upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ticketId: activeTicket.id,
+            fileName: f.name,
+            mimeType,
+            sizeBytes: f.size,
+          }),
+        });
+        const signData = await signRes.json().catch(() => null);
+        if (!signRes.ok || !signData?.ok) {
+          throw new Error(
+            signData?.error || `No se pudo preparar la subida de "${f.name}" (HTTP ${signRes.status}).`
+          );
+        }
+
+        if (signData.mode === 'direct_supabase') {
+          if (!supabase) {
+            throw new Error('Cliente de Supabase no disponible en el navegador.');
+          }
+          const { data: upData, error: upErr } = await supabase.storage
+            .from(signData.bucket)
+            .uploadToSignedUrl(signData.objectKey, signData.token, f, {
+              contentType: mimeType,
+            });
+          if (upErr) {
+            throw new Error(`Error al subir "${f.name}": ${upErr.message}`);
+          }
+          uploaded.push({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: signData.fileName || f.name,
+            size: f.size,
+            type: mimeType,
+            url: '',
+            textContent,
+            storageProvider: 'supabase',
+            storagePath: signData.storagePath,
+            externalItemId: upData?.path || signData.objectKey,
+          });
+        } else {
+          const fd = new FormData();
+          fd.append('file', f);
+          fd.append('ticketId', activeTicket.id);
+          fd.append('org', signData.org || activeTicket.org);
+          fd.append('ticketNumber', signData.ticketCode || activeTicket.code);
+          if (textContent) fd.append('extractedText', textContent);
+          const upRes = await authFetch('/api/attachments/upload', { method: 'POST', body: fd });
+          const upData = await upRes.json().catch(() => null);
+          if (!upRes.ok || !upData?.ok || !upData?.upload) {
+            throw new Error(
+              upData?.error || `Error al subir "${f.name}" (HTTP ${upRes.status}).`
+            );
+          }
+          uploaded.push({
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name: upData.upload.fileName || f.name,
+            size: f.size,
+            type: mimeType,
+            url: upData.upload.webUrl || '',
+            textContent,
+            storageProvider: upData.upload.storageProvider || 'onedrive',
+            storagePath: upData.upload.storagePath,
+            externalItemId: upData.upload.externalItemId,
+            webUrl: upData.upload.webUrl,
+          });
+        }
+      }
+
+      if (uploaded.length > 0) {
+        await handleSend(uploaded);
+      }
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'No se pudo subir el archivo adjunto.'
+      );
+    } finally {
+      setUploading(false);
+      e.target.value = '';
+    }
   };
 
   const handlePriorityChange = async (next: Priority) => {
@@ -558,7 +649,9 @@ export default function InboxPage() {
                             >
                               <FileText className="h-3.5 w-3.5 shrink-0" />
                               <span className="truncate flex-1">{att.name}</span>
-                              <span className="text-[10px] opacity-80 shrink-0">Ver</span>
+                              <span className="text-[10px] opacity-80 shrink-0">
+                                {att.unavailable && !att.textContent ? 'Sin respaldo' : 'Ver'}
+                              </span>
                             </button>
                           ))}
                         </div>
@@ -569,7 +662,25 @@ export default function InboxPage() {
               ))}
             </div>
 
-            <div className="p-2.5 md:p-3 border-t border-[var(--border)] bg-[var(--surface)] shrink-0">
+            <div className="p-2.5 md:p-3 border-t border-[var(--border)] bg-[var(--surface)] shrink-0 space-y-2">
+              {uploadError && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+                  <span className="truncate">{uploadError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setUploadError(null)}
+                    aria-label="Cerrar error"
+                    className="shrink-0 p-0.5 hover:bg-rose-500/20 rounded"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+              {uploading && (
+                <div className="text-[11px] text-indigo-600 dark:text-indigo-400 px-1">
+                  Subiendo archivo adjunto...
+                </div>
+              )}
               <div className="flex items-center gap-1.5 md:gap-2">
                 <input
                   ref={fileInputRef}
@@ -580,9 +691,10 @@ export default function InboxPage() {
                 />
                 <button
                   type="button"
+                  disabled={uploading || sending}
                   onClick={() => fileInputRef.current?.click()}
-                  title="Adjuntar archivos"
-                  className="p-2 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-muted)] shrink-0"
+                  title="Adjuntar archivos (hasta 50 MB)"
+                  className="p-2 rounded-lg border border-[var(--border)] hover:bg-[var(--surface-muted)] disabled:opacity-50 shrink-0"
                 >
                   <Paperclip className="h-4 w-4 text-[var(--text-muted)]" />
                 </button>

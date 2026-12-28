@@ -436,6 +436,12 @@ create trigger trg_ticket_attachments_search_vector
   before insert or update of file_name, extracted_text on public.ticket_attachments
   for each row execute function public.update_ticket_attachments_search_vector();
 
+-- Private Supabase Storage bucket (used when STORAGE_PROVIDER=supabase or as zero-config fallback)
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('ticketera-attachments', 'ticketera-attachments', false, 52428800)
+on conflict (id) do update
+set file_size_limit = excluded.file_size_limit;
+
 -- -----------------------------------------------------------------------------
 -- 3.10 meetings: Microsoft Teams meeting metadata, rounded hours & transcript
 -- -----------------------------------------------------------------------------

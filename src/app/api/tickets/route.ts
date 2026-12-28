@@ -12,6 +12,11 @@ import {
   isManagerRole,
   sanitizeTicketHoursForRole,
 } from '@/lib/rbac';
+import {
+  createSupabaseSignedDownloadUrls,
+  isSimulatedUrl,
+  stripLeadingSlash,
+} from '@/lib/storage';
 
 function formatUserLabel(u: {
   full_name?: string | null;
@@ -85,18 +90,37 @@ export async function GET(req: Request) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
 
-  const tickets = (rows ?? [])
-    .filter((row: Record<string, unknown>) =>
-      canAccessTicket(
-        user,
-        {
-          id: String(row.id),
-          organization_id: row.organization_id ? String(row.organization_id) : null,
-          assigned_to: row.assigned_to ? String(row.assigned_to) : null,
-        },
-        participantTicketIds
-      )
+  const accessibleRows = (rows ?? []).filter((row: Record<string, unknown>) =>
+    canAccessTicket(
+      user,
+      {
+        id: String(row.id),
+        organization_id: row.organization_id ? String(row.organization_id) : null,
+        assigned_to: row.assigned_to ? String(row.assigned_to) : null,
+      },
+      participantTicketIds
     )
+  );
+
+  // Firmar en lote las URLs privadas de Supabase Storage solo para tickets accesibles
+  const supabaseKeysToSign: string[] = [];
+  for (const row of accessibleRows as Array<Record<string, unknown>>) {
+    const rawMessages = (Array.isArray(row.ticket_messages) ? row.ticket_messages : []) as Array<Record<string, unknown>>;
+    for (const m of rawMessages) {
+      const rawAtts = (Array.isArray(m.ticket_attachments) ? m.ticket_attachments : []) as Array<Record<string, unknown>>;
+      for (const a of rawAtts) {
+        const provider = String(a.storage_provider ?? '');
+        const extId = String(a.external_item_id ?? '');
+        const rawPath = String(a.storage_path ?? '');
+        if (provider === 'supabase' && !extId.startsWith('sim-') && rawPath) {
+          supabaseKeysToSign.push(stripLeadingSlash(rawPath));
+        }
+      }
+    }
+  }
+  const signedUrls = await createSupabaseSignedDownloadUrls(supabaseKeysToSign, 3600);
+
+  const tickets = accessibleRows
     .map((row: Record<string, unknown>) => {
       const org = row.organizations as { id?: string; name?: string; currency?: string } | null;
       const st = row.workflow_statuses as { id?: string; code?: string; label?: string; color?: string; is_closed?: boolean } | null;
@@ -127,20 +151,35 @@ export async function GET(req: Request) {
               })
             : '',
           createdAt: String(m.created_at ?? ''),
-          attachments: rawAtts.map((a) => ({
-            id: String(a.id),
-            name: String(a.file_name ?? 'archivo'),
-            size: Number(a.size_bytes ?? 0),
-            type: String(a.mime_type ?? 'application/octet-stream'),
-            url:
-              (typeof a.web_url === 'string' && a.web_url) ||
-              (typeof a.extracted_text === 'string' && a.extracted_text
-                ? 'data:text/plain;charset=utf-8,' + encodeURIComponent(a.extracted_text)
-                : ''),
-            textContent: typeof a.extracted_text === 'string' && a.extracted_text ? a.extracted_text : undefined,
-            storageProvider: String(a.storage_provider ?? 'onedrive'),
-            storagePath: String(a.storage_path ?? ''),
-          })),
+          attachments: rawAtts.map((a) => {
+            const storageProvider = String(a.storage_provider ?? 'onedrive');
+            const storagePath = String(a.storage_path ?? '');
+            const extId = String(a.external_item_id ?? '');
+            const rawWebUrl = typeof a.web_url === 'string' ? a.web_url : '';
+            const extractedText = typeof a.extracted_text === 'string' ? a.extracted_text : '';
+
+            const signedUrl =
+              storageProvider === 'supabase' && !extId.startsWith('sim-') && storagePath
+                ? signedUrls.get(stripLeadingSlash(storagePath)) ?? ''
+                : '';
+            const validWebUrl = rawWebUrl && !isSimulatedUrl(rawWebUrl) ? rawWebUrl : '';
+            const dataUrl = extractedText
+              ? 'data:text/plain;charset=utf-8,' + encodeURIComponent(extractedText)
+              : '';
+            const resolvedUrl = signedUrl || validWebUrl || dataUrl;
+
+            return {
+              id: String(a.id),
+              name: String(a.file_name ?? 'archivo'),
+              size: Number(a.size_bytes ?? 0),
+              type: String(a.mime_type ?? 'application/octet-stream'),
+              url: resolvedUrl,
+              textContent: extractedText || undefined,
+              storageProvider,
+              storagePath,
+              unavailable: !resolvedUrl,
+            };
+          }),
         };
       });
 

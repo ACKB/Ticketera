@@ -1,7 +1,16 @@
 import { NextResponse } from 'next/server';
+import { getSupabaseServerClient } from '@/lib/supabase';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  getParticipantTicketIds,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import { canAccessTicket } from '@/lib/rbac';
 import {
   getStorageProvider,
   isStorageConfigured,
+  resolveEffectiveStorageProvider,
   uploadAndRecordAttachment,
   uploadAttachment,
   type StorageProvider,
@@ -10,9 +19,11 @@ import {
 export async function GET() {
   try {
     const provider = getStorageProvider();
-    const configured = isStorageConfigured(provider);
+    const effectiveProvider = resolveEffectiveStorageProvider();
+    const configured = isStorageConfigured(effectiveProvider);
     return NextResponse.json({
       provider,
+      effectiveProvider,
       configured,
       mode: configured ? 'live' : 'simulated',
     });
@@ -23,6 +34,9 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+
   try {
     const formData = await req.formData();
     const file = formData.get('file');
@@ -30,17 +44,50 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'file is required' }, { status: 400 });
     }
 
-    const org = String(formData.get('org') ?? 'general');
-    const ticketNumber = String(formData.get('ticketNumber') ?? formData.get('ticketCode') ?? 'sin-ticket');
+    let org = String(formData.get('org') ?? 'general');
+    let ticketNumber = String(formData.get('ticketNumber') ?? formData.get('ticketCode') ?? 'sin-ticket');
     const ticketId = formData.get('ticketId');
-    const uploadedBy = formData.get('uploadedBy');
     const messageId = formData.get('messageId');
     const extractedText = formData.get('extractedText');
     const providerRaw = formData.get('provider');
-    const provider =
+    const providerOverride =
       typeof providerRaw === 'string' && providerRaw.trim()
         ? (providerRaw.trim().toLowerCase() as StorageProvider)
         : undefined;
+    const provider = resolveEffectiveStorageProvider(providerOverride);
+
+    if (typeof ticketId === 'string' && ticketId.trim()) {
+      const supabase = getSupabaseServerClient();
+      if (supabase) {
+        const [{ data: ticket }, participantTicketIds] = await Promise.all([
+          supabase
+            .from('tickets')
+            .select('id, code, organization_id, assigned_to, organizations(name)')
+            .eq('id', ticketId.trim())
+            .maybeSingle(),
+          getParticipantTicketIds(user.id),
+        ]);
+        if (!ticket) {
+          return NextResponse.json({ ok: false, error: 'Ticket no encontrado.' }, { status: 404 });
+        }
+        if (
+          !canAccessTicket(
+            user,
+            {
+              id: String(ticket.id),
+              organization_id: ticket.organization_id ? String(ticket.organization_id) : null,
+              assigned_to: ticket.assigned_to ? String(ticket.assigned_to) : null,
+            },
+            participantTicketIds
+          )
+        ) {
+          return forbiddenResponse('No puedes adjuntar archivos en este ticket.');
+        }
+        const orgRel = ticket.organizations as { name?: string } | Array<{ name?: string }> | null;
+        org = Array.isArray(orgRel) ? orgRel[0]?.name || org : orgRel?.name || org;
+        ticketNumber = String(ticket.code || ticketNumber);
+      }
+    }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
     const uploadInput = {
@@ -52,10 +99,10 @@ export async function POST(req: Request) {
       provider,
     };
 
-    if (typeof ticketId === 'string' && ticketId.trim() && typeof uploadedBy === 'string' && uploadedBy.trim()) {
+    if (typeof ticketId === 'string' && ticketId.trim()) {
       const result = await uploadAndRecordAttachment(uploadInput, {
         ticketId: ticketId.trim(),
-        uploadedBy: uploadedBy.trim(),
+        uploadedBy: user.id,
         messageId: typeof messageId === 'string' && messageId.trim() ? messageId.trim() : null,
         extractedText: typeof extractedText === 'string' ? extractedText : '',
       });

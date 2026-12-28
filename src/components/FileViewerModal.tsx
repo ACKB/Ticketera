@@ -1,7 +1,16 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { X, FileText, Download, FileSpreadsheet, Presentation, Code2 } from 'lucide-react';
+import {
+  X,
+  FileText,
+  Download,
+  FileSpreadsheet,
+  Presentation,
+  Code2,
+  ExternalLink,
+  AlertTriangle,
+} from 'lucide-react';
 
 export interface ChatAttachment {
   id: string;
@@ -10,12 +19,20 @@ export interface ChatAttachment {
   type: string;
   url: string;
   textContent?: string;
+  storageProvider?: string;
+  storagePath?: string;
+  unavailable?: boolean;
 }
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isSimulatedOrMissing(file: ChatAttachment): boolean {
+  if (file.unavailable || !file.url) return true;
+  return /\/simulated\//i.test(file.url);
 }
 
 function isTextLike(file: ChatAttachment): boolean {
@@ -26,7 +43,7 @@ function isTextLike(file: ChatAttachment): boolean {
     t.includes('json') ||
     t.includes('javascript') ||
     t.includes('xml') ||
-    /\.(ts|tsx|js|jsx|py|sql|abap|sh|md|csv|txt|json|yml|yaml|env|log)$/.test(n)
+    /\.(ts|tsx|js|jsx|py|sql|abap|sh|md|markdown|csv|txt|json|yml|yaml|env|log)$/.test(n)
   );
 }
 
@@ -38,28 +55,55 @@ export function FileViewerModal({
   onClose: () => void;
 }) {
   const [loadedText, setLoadedText] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!file) {
       setLoadedText(null);
+      setLoadError(null);
       return;
     }
+    setLoadError(null);
     if (file.textContent !== undefined) {
       setLoadedText(file.textContent);
       return;
     }
     if (isTextLike(file)) {
-      fetch(file.url)
-        .then((r) => r.text())
-        .then((txt) => setLoadedText(txt.slice(0, 100_000)))
-        .catch(() => setLoadedText('No se pudo previsualizar este archivo de texto.'));
-    } else {
+      if (isSimulatedOrMissing(file)) {
+        setLoadedText(null);
+        setLoadError(
+          'Este archivo se adjuntó antes de activar el almacenamiento real, por lo que no se guardó su contenido. Vuelve a subirlo para visualizarlo.'
+        );
+        return;
+      }
+      let cancelled = false;
       setLoadedText(null);
+      fetch(file.url)
+        .then(async (r) => {
+          if (!r.ok) {
+            throw new Error(`HTTP ${r.status}`);
+          }
+          return r.text();
+        })
+        .then((txt) => {
+          if (!cancelled) setLoadedText(txt.slice(0, 200_000));
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setLoadError('No se pudo cargar el contenido de este archivo. Intenta descargarlo o volver a subirlo.');
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
     }
+    setLoadedText(null);
   }, [file]);
 
   if (!file) return null;
 
+  const missing = isSimulatedOrMissing(file);
+  const hasRealUrl = !missing && Boolean(file.url);
   const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(file.name);
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
   const isText = isTextLike(file);
@@ -84,14 +128,27 @@ export function FileViewerModal({
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <a
-              href={file.url}
-              download={file.name}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--border)] hover:bg-[var(--surface-muted)] text-xs font-medium"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Descargar</span>
-            </a>
+            {hasRealUrl && !file.url.startsWith('data:') && (
+              <a
+                href={file.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--border)] hover:bg-[var(--surface-muted)] text-xs font-medium"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Abrir</span>
+              </a>
+            )}
+            {hasRealUrl && (
+              <a
+                href={file.url}
+                download={file.name}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--border)] hover:bg-[var(--surface-muted)] text-xs font-medium"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Descargar</span>
+              </a>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -103,8 +160,31 @@ export function FileViewerModal({
           </div>
         </header>
 
-        <div className="flex-1 overflow-auto p-4 bg-[var(--bg)] flex items-center justify-center min-h-[260px]">
-          {isImage ? (
+        <div className="flex-1 overflow-auto p-4 bg-[var(--bg)] flex flex-col items-center justify-center min-h-[260px] gap-3">
+          {isText && file.textContent !== undefined ? (
+            <div className="w-full h-full max-h-[70dvh] overflow-auto rounded-lg border border-[var(--border)] bg-slate-950 text-slate-100 p-4">
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-400 mb-2">
+                <Code2 className="h-3.5 w-3.5" />
+                <span>Vista previa de código / texto</span>
+              </div>
+              <pre className="text-xs font-mono whitespace-pre-wrap break-words leading-relaxed">
+                {loadedText ?? file.textContent}
+              </pre>
+            </div>
+          ) : missing ? (
+            <div className="text-center space-y-3 p-6 max-w-md">
+              <div className="mx-auto h-12 w-12 rounded-xl bg-amber-500/15 flex items-center justify-center text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="h-6 w-6" />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-sm font-semibold">{file.name}</div>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                  {loadError ||
+                    'Este archivo no tiene un respaldo almacenado (se adjuntó antes de activar el almacenamiento real o superó el límite anterior de 4.5 MB). Vuelve a subirlo ahora para visualizarlo y descargarlo.'}
+                </p>
+              </div>
+            </div>
+          ) : isImage ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img
               src={file.url}
@@ -112,11 +192,25 @@ export function FileViewerModal({
               className="max-w-full max-h-[72dvh] rounded-lg object-contain"
             />
           ) : isPdf ? (
-            <iframe
-              src={file.url}
-              title={file.name}
-              className="w-full h-[70dvh] rounded-lg border border-[var(--border)] bg-white"
-            />
+            <div className="w-full flex flex-col gap-2">
+              <iframe
+                src={file.url}
+                title={file.name}
+                className="w-full h-[68dvh] rounded-lg border border-[var(--border)] bg-white"
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)] px-1">
+                <span>Si tu navegador móvil no renderiza PDFs incrustados, ábrelo en pestaña nueva.</span>
+                <a
+                  href={file.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 font-medium shrink-0 hover:underline"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Abrir PDF
+                </a>
+              </div>
+            </div>
           ) : isText ? (
             <div className="w-full h-full max-h-[70dvh] overflow-auto rounded-lg border border-[var(--border)] bg-slate-950 text-slate-100 p-4">
               <div className="flex items-center gap-1.5 text-[11px] text-slate-400 mb-2">
@@ -124,7 +218,7 @@ export function FileViewerModal({
                 <span>Vista previa de código / texto</span>
               </div>
               <pre className="text-xs font-mono whitespace-pre-wrap break-words leading-relaxed">
-                {loadedText ?? 'Cargando contenido...'}
+                {loadError ?? loadedText ?? 'Cargando contenido...'}
               </pre>
             </div>
           ) : (

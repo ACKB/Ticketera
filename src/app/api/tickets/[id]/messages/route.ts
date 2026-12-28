@@ -97,7 +97,10 @@ export async function POST(
           ? att.storageProvider
           : 'onedrive',
         external_item_id: att.externalItemId || null,
-        web_url: att.webUrl || null,
+        web_url:
+          att.storageProvider === 'supabase' || (typeof att.webUrl === 'string' && /\/simulated\//i.test(att.webUrl))
+            ? null
+            : att.webUrl || null,
         mime_type: att.type || 'application/octet-stream',
         size_bytes: Number.isFinite(Number(att.size)) ? Math.max(0, Math.round(Number(att.size))) : 0,
         extracted_text: typeof att.textContent === 'string' ? att.textContent : '',

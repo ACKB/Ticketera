@@ -4,7 +4,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   buildStoragePath,
   getStorageProvider,
+  isSimulatedUrl,
   isStorageConfigured,
+  resolveEffectiveStorageProvider,
   resolveOneDriveTarget,
   sanitizePathSegment,
   saveAttachmentMetadata,
@@ -99,6 +101,26 @@ describe('storage provider configuration', () => {
       driveBaseUrl: 'https://graph.microsoft.com/v1.0/drives/drv-sharepoint-123',
       isSharePoint: true,
     });
+  });
+
+  it('auto-selects supabase when STORAGE_PROVIDER and M365 are unset, and detects simulated URLs', () => {
+    clearStorageEnv();
+    assert.equal(resolveEffectiveStorageProvider(), 'onedrive');
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-key';
+    assert.equal(resolveEffectiveStorageProvider(), 'supabase');
+
+    process.env.STORAGE_PROVIDER = 'onedrive';
+    assert.equal(resolveEffectiveStorageProvider(), 'onedrive');
+
+    assert.equal(
+      isSimulatedUrl('https://onedrive.live.com/simulated/root:/Ticketera/a/b.md'),
+      true
+    );
+    assert.equal(isSimulatedUrl('https://my-bucket.r2.local/Ticketera/a/b.pdf'), true);
+    assert.equal(isSimulatedUrl('https://example.supabase.co/storage/v1/object/sign/b/a.pdf'), false);
+    assert.equal(isSimulatedUrl(''), false);
   });
 });
 

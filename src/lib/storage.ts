@@ -119,7 +119,31 @@ export function buildStoragePath(
   };
 }
 
-function stripLeadingSlash(path: string): string {
+export function getSupabaseBucket(): string {
+  return process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'ticketera-attachments';
+}
+
+export function isSimulatedUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  return /\/simulated\//i.test(url) || /^https:\/\/[^/]+\.(r2|supabase)\.local\//i.test(url);
+}
+
+/**
+ * Resuelve el proveedor efectivo de almacenamiento:
+ * - Si se pasa override o STORAGE_PROVIDER explícito, se respeta.
+ * - Si no está definido y OneDrive/SharePoint no tiene credenciales, pero Supabase sí está
+ *   configurado, usa 'supabase' para que los adjuntos funcionen de verdad sin esperar Entra ID.
+ * - En caso contrario cae al default 'onedrive' (modo simulado limpio).
+ */
+export function resolveEffectiveStorageProvider(override?: string): StorageProvider {
+  const explicit = (override ?? process.env.STORAGE_PROVIDER ?? '').trim();
+  if (explicit) return getStorageProvider(explicit);
+  if (isStorageConfigured('onedrive')) return 'onedrive';
+  if (isStorageConfigured('supabase')) return 'supabase';
+  return 'onedrive';
+}
+
+export function stripLeadingSlash(path: string): string {
   return path.replace(/^\/+/, '');
 }
 
@@ -393,7 +417,7 @@ async function uploadToSupabaseStorage(
     );
   }
 
-  const bucket = process.env.SUPABASE_STORAGE_BUCKET?.trim() || 'ticketera-attachments';
+  const bucket = getSupabaseBucket();
   const objectKey = stripLeadingSlash(storagePath);
 
   const { data, error } = await supabase.storage
@@ -407,7 +431,10 @@ async function uploadToSupabaseStorage(
     throw new Error(`Supabase Storage upload failed: ${error.message}`);
   }
 
-  const { data: urlData } = supabase.storage.from(bucket).getPublicUrl(objectKey);
+  const { data: signedData } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(objectKey, 3600);
+  const { data: publicData } = supabase.storage.from(bucket).getPublicUrl(objectKey);
 
   return {
     mode: 'live',
@@ -416,9 +443,88 @@ async function uploadToSupabaseStorage(
     fileName: safeFileName,
     mimeType,
     sizeBytes: buffer.byteLength,
-    externalItemId: (data as { id?: string; path?: string })?.id || data?.path || objectKey,
-    webUrl: urlData.publicUrl,
+    externalItemId: data?.path || objectKey,
+    webUrl: signedData?.signedUrl || publicData.publicUrl,
   };
+}
+
+export interface SupabaseSignedUploadTarget {
+  storageProvider: 'supabase';
+  bucket: string;
+  objectKey: string;
+  storagePath: string;
+  fileName: string;
+  mimeType: string;
+  signedUrl: string;
+  token: string;
+}
+
+export async function createSupabaseSignedUploadTarget(input: {
+  org: string;
+  ticketNumber: string;
+  fileName: string;
+  mimeType?: string;
+}): Promise<SupabaseSignedUploadTarget> {
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    throw new Error('Supabase no configurado para subida firmada.');
+  }
+
+  const { storagePath, safeFileName } = buildStoragePath(
+    input.org,
+    input.ticketNumber,
+    input.fileName
+  );
+  const bucket = getSupabaseBucket();
+  const objectKey = stripLeadingSlash(storagePath);
+  const mimeType = input.mimeType?.trim() || 'application/octet-stream';
+
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUploadUrl(objectKey, { upsert: true });
+
+  if (error || !data?.signedUrl || !data?.token) {
+    throw new Error(error?.message || 'No se pudo generar URL firmada de subida.');
+  }
+
+  return {
+    storageProvider: 'supabase',
+    bucket,
+    objectKey,
+    storagePath,
+    fileName: safeFileName,
+    mimeType,
+    signedUrl: data.signedUrl,
+    token: data.token,
+  };
+}
+
+export async function createSupabaseSignedDownloadUrls(
+  objectKeys: string[],
+  expiresIn = 3600
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const uniqueKeys = Array.from(new Set(objectKeys.map((k) => stripLeadingSlash(k)).filter(Boolean)));
+  if (uniqueKeys.length === 0) return map;
+
+  const supabase = getSupabaseServerClient();
+  if (!supabase) return map;
+
+  const bucket = getSupabaseBucket();
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUrls(uniqueKeys, expiresIn);
+
+  if (error || !Array.isArray(data)) return map;
+
+  for (let i = 0; i < data.length; i++) {
+    const item = data[i];
+    const key = item?.path ? stripLeadingSlash(item.path) : uniqueKeys[i];
+    if (key && item?.signedUrl) {
+      map.set(key, item.signedUrl);
+    }
+  }
+  return map;
 }
 
 function hmacSha256(key: string | Buffer, data: string): Buffer {
@@ -565,7 +671,7 @@ async function uploadToR2(
 export async function uploadAttachment(
   input: UploadAttachmentInput
 ): Promise<StorageUploadResult> {
-  const provider = getStorageProvider(input.provider);
+  const provider = resolveEffectiveStorageProvider(input.provider);
   const { storagePath, safeFileName } = buildStoragePath(
     input.org,
     input.ticketNumber,
