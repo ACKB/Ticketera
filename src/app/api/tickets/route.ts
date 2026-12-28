@@ -155,6 +155,7 @@ export async function GET(req: Request) {
           senderEmail: String(sender?.email ?? '').trim().toLowerCase(),
           sender: msgType === 'system' ? 'Sistema / Laya AI' : formatUserLabel(sender),
           role: senderRole,
+          messageType: msgType,
           text: String(m.body ?? ''),
           time: m.created_at
             ? new Date(String(m.created_at)).toLocaleTimeString('es-PE', {

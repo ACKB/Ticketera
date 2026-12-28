@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { FileViewerModal, type ChatAttachment } from '@/components/FileViewerModal';
 import { DriveAttachmentThumb } from '@/components/DriveAttachmentThumb';
+import { ReunionScheduler } from '@/components/ReunionScheduler';
 import { authFetch, getAccessToken, type ClientUserProfile } from '@/lib/auth-client';
 import {
   formatBytes,
@@ -44,6 +45,7 @@ interface InboxMessage {
   senderEmail?: string;
   sender: string;
   role: 'client' | 'consultant' | 'system';
+  messageType?: string;
   text: string;
   time: string;
   attachments?: ChatAttachment[];
@@ -129,6 +131,10 @@ export default function InboxPage() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
   const [viewerFile, setViewerFile] = useState<ChatAttachment | null>(null);
+  const [reunionModal, setReunionModal] = useState<{
+    ticketId: string;
+    messageId: string | null;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFilesRef = useRef<PendingAttachment[]>([]);
   pendingFilesRef.current = pendingFiles;
@@ -491,7 +497,7 @@ export default function InboxPage() {
 
       const isMeetingCmd = draft.trim().startsWith('/reunion');
       const textToSend = isMeetingCmd
-        ? 'Tarjeta /reunion creada: Jueves — Coincidencia sugerida 11:00–12:00 Perú / 13:00–14:00 Chile.'
+        ? 'Encuesta /reunion abierta — desliza en el calendario vertical para marcar tus horas disponibles.'
         : draft.trim() || `Archivo adjunto: ${uploadedAttachments.map((a) => a.name).join(', ')}`;
 
       const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
@@ -507,16 +513,62 @@ export default function InboxPage() {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.error || 'No se pudo guardar el mensaje.');
       }
+      const msgData = await res.json().catch(() => null);
 
       setDraft('');
       clearAllPendingFiles();
       await loadInbox(activeTicket.id);
+      if (isMeetingCmd && msgData?.message?.id) {
+        setReunionModal({
+          ticketId: activeTicket.id,
+          messageId: String(msgData.message.id),
+        });
+      }
     } catch (err) {
       setUploadError(
         err instanceof Error ? err.message : 'No se pudo enviar el mensaje o archivo.'
       );
     } finally {
       setUploading(false);
+      setSending(false);
+    }
+  };
+
+  const handleOpenReunion = async () => {
+    if (!activeTicket || sending) return;
+    const existingPoll = [...activeTicket.messages]
+      .reverse()
+      .find((m) => m.messageType === 'meeting_poll');
+    if (existingPoll) {
+      setReunionModal({ ticketId: activeTicket.id, messageId: existingPoll.id });
+      return;
+    }
+
+    setSending(true);
+    setUploadError(null);
+    try {
+      const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'Encuesta /reunion abierta — desliza en el calendario vertical para marcar tus horas disponibles.',
+          messageType: 'meeting_poll',
+        }),
+      });
+      const msgData = await res.json().catch(() => null);
+      if (!res.ok || !msgData?.message?.id) {
+        throw new Error(msgData?.error || 'No se pudo abrir el coordinador /reunion.');
+      }
+      await loadInbox(activeTicket.id);
+      setReunionModal({
+        ticketId: activeTicket.id,
+        messageId: String(msgData.message.id),
+      });
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'No se pudo abrir el calendario /reunion.'
+      );
+    } finally {
       setSending(false);
     }
   };
@@ -810,7 +862,28 @@ export default function InboxPage() {
                         : 'justify-start'
                     }`}
                   >
-                    {m.role === 'system' ? (
+                    {m.messageType === 'meeting_poll' ? (
+                      <div className="w-full max-w-sm rounded-xl border border-indigo-500/35 bg-indigo-500/10 p-3 text-xs space-y-2 shadow-sm">
+                        <div className="flex items-center gap-2 font-semibold text-indigo-800 dark:text-indigo-200">
+                          <Calendar className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                          <span>Coordinador de reunión (/reunion)</span>
+                        </div>
+                        <p className="text-[var(--text)]/90 leading-relaxed">{m.text}</p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setReunionModal({
+                              ticketId: activeTicket.id,
+                              messageId: m.id,
+                            })
+                          }
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors"
+                        >
+                          <Calendar className="h-3.5 w-3.5" />
+                          Abrir calendario de disponibilidad
+                        </button>
+                      </div>
+                    ) : m.role === 'system' ? (
                       <div className="max-w-lg rounded-lg border border-indigo-500/20 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
                         <Sparkles className="h-3.5 w-3.5 shrink-0" />
                         <span>{m.text}</span>
@@ -1000,9 +1073,10 @@ export default function InboxPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDraft('/reunion')}
-                  title="Insertar comando /reunion"
-                  className="inline-flex items-center gap-1 px-2 py-2 rounded-lg border border-[var(--border)] text-xs font-medium hover:bg-[var(--surface-muted)] shrink-0"
+                  disabled={sending || uploading}
+                  onClick={handleOpenReunion}
+                  title="Abrir calendario de disponibilidad /reunion"
+                  className="inline-flex items-center gap-1 px-2 py-2 rounded-lg border border-[var(--border)] text-xs font-medium hover:bg-[var(--surface-muted)] disabled:opacity-50 shrink-0"
                 >
                   <Calendar className="h-3.5 w-3.5 text-indigo-600" />
                   <span className="hidden sm:inline">/reunion</span>
@@ -1139,6 +1213,18 @@ export default function InboxPage() {
       )}
 
       <FileViewerModal file={viewerFile} onClose={() => setViewerFile(null)} />
+
+      {reunionModal && (
+        <ReunionScheduler
+          ticketId={reunionModal.ticketId}
+          messageId={reunionModal.messageId}
+          currentUser={currentUser}
+          onClose={() => setReunionModal(null)}
+          onSaved={() => {
+            if (activeTicket) loadInbox(activeTicket.id);
+          }}
+        />
+      )}
     </AppShell>
   );
 }

@@ -16,6 +16,9 @@ export interface ClientUserProfile {
   modules: string[];
   currency: string;
   timezone: string;
+  workStartTime?: string;
+  workEndTime?: string;
+  workDays?: number[];
 }
 
 export async function getAccessToken(): Promise<string | null> {

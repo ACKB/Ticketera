@@ -3,7 +3,8 @@
 import { useState, use, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
-import { authFetch } from '@/lib/auth-client';
+import { ReunionScheduler } from '@/components/ReunionScheduler';
+import { authFetch, type ClientUserProfile } from '@/lib/auth-client';
 import {
   APPROVAL_STATUS_META,
   WORK_TYPE_LABELS,
@@ -59,6 +60,7 @@ export default function TicketDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+  const [currentUser, setCurrentUser] = useState<ClientUserProfile | null>(null);
   const [role, setRole] = useState<DbRole | null>(null);
   const [basic, setBasic] = useState<BasicTicketInfo | null>(null);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -80,7 +82,14 @@ export default function TicketDetailPage({
   const rounded = roundMeetingMinutesToHalfHour(meetingMinutes);
 
   const loadTicket = useCallback(async () => {
-    const res = await authFetch(`/api/tickets/${encodeURIComponent(id)}`);
+    const [res, meRes] = await Promise.all([
+      authFetch(`/api/tickets/${encodeURIComponent(id)}`),
+      authFetch('/api/auth/me'),
+    ]);
+    if (meRes.ok) {
+      const meData = await meRes.json().catch(() => null);
+      if (meData?.user) setCurrentUser(meData.user as ClientUserProfile);
+    }
     if (res.status === 403 || res.status === 404) {
       setAccessDenied(true);
       return;
@@ -404,12 +413,14 @@ export default function TicketDetailPage({
                     )}
                   </div>
                 </div>
-                <p className="text-xs text-[var(--text-muted)]">
-                  Coincidencia detectada dentro del horario laboral personal (aviso suave si hay bloques fuera de rango):
-                </p>
-                <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 p-3 text-xs font-medium text-indigo-800 dark:text-indigo-200">
-                  Jueves — 11:00–12:00 Perú (America/Lima) / 13:00–14:00 Chile (America/Santiago)
-                </div>
+                {basic?.id && (
+                  <ReunionScheduler
+                    embedded
+                    ticketId={basic.id}
+                    messageId={null}
+                    currentUser={currentUser}
+                  />
+                )}
 
                 {scheduled && (
                   <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs space-y-1 text-emerald-800 dark:text-emerald-200">

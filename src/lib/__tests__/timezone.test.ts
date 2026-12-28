@@ -5,6 +5,12 @@ import {
   formatInTimezone,
   findExactOverlaps,
   buildPrudentSuggestionMessage,
+  snapMinutes,
+  localDateTimeToUtcIso,
+  clipSlotsToLocalDay,
+  isRangeOutsideWorkHours,
+  mergeUtcSlots,
+  getDateKeyInTimezone,
 } from '../timezone.ts';
 
 describe('isWithinWorkHours', () => {
@@ -84,5 +90,68 @@ describe('findExactOverlaps', () => {
 
     assert.equal(overlaps.length, 0);
     assert.match(buildPrudentSuggestionMessage(overlaps), /No exact overlapping slots/i);
+  });
+});
+
+describe('vertical calendar drag helpers', () => {
+  it('snaps minutes to 15 or 30 minute intervals', () => {
+    assert.equal(snapMinutes(608, 15), 615);
+    assert.equal(snapMinutes(607, 15), 600);
+    assert.equal(snapMinutes(676, 30), 690);
+    assert.equal(snapMinutes(674, 30), 660);
+  });
+
+  it('converts local wall-clock time to UTC accurately for Lima (UTC-5) and Santiago (UTC-3 in Dec)', () => {
+    // 2026-12-29 11:00 Lima = 16:00 UTC; 19:00 Lima = 00:00 UTC (+1 day)
+    assert.equal(localDateTimeToUtcIso('2026-12-29', 11 * 60, 'America/Lima'), '2026-12-29T16:00:00.000Z');
+    assert.equal(localDateTimeToUtcIso('2026-12-29', 19 * 60, 'America/Lima'), '2026-12-30T00:00:00.000Z');
+    // 2026-12-29 18:00 Santiago (UTC-3) = 21:00 UTC = 16:00 Lima
+    assert.equal(localDateTimeToUtcIso('2026-12-29', 18 * 60, 'America/Santiago'), '2026-12-29T21:00:00.000Z');
+    assert.equal(getDateKeyInTimezone('2026-12-30T00:00:00.000Z', 'America/Lima'), '2026-12-29');
+  });
+
+  it('clips cross-timezone UTC slots onto the viewer local day and computes exact overlap', () => {
+    // Lima: 11:00-19:00 (16:00Z - 00:00Z next day)
+    const peSlot = {
+      startUtc: localDateTimeToUtcIso('2026-12-29', 11 * 60, 'America/Lima'),
+      endUtc: localDateTimeToUtcIso('2026-12-29', 19 * 60, 'America/Lima'),
+    };
+    // Chile: 18:00-20:00 CL (21:00Z - 23:00Z = 16:00-18:00 Lima)
+    const clSlot = {
+      startUtc: localDateTimeToUtcIso('2026-12-29', 18 * 60, 'America/Santiago'),
+      endUtc: localDateTimeToUtcIso('2026-12-29', 20 * 60, 'America/Santiago'),
+    };
+
+    const clippedClInLima = clipSlotsToLocalDay([clSlot], '2026-12-29', 'America/Lima');
+    assert.equal(clippedClInLima.length, 1);
+    assert.equal(clippedClInLima[0].startMin, 16 * 60);
+    assert.equal(clippedClInLima[0].endMin, 18 * 60);
+
+    const overlaps = findExactOverlaps([
+      { userId: 'pe', slots: [peSlot] },
+      { userId: 'cl', slots: [clSlot] },
+    ]);
+    assert.equal(overlaps.length, 1);
+    const ovInLima = clipSlotsToLocalDay(overlaps, '2026-12-29', 'America/Lima');
+    assert.equal(ovInLima[0].startMin, 16 * 60);
+    assert.equal(ovInLima[0].endMin, 18 * 60);
+  });
+
+  it('flags out-of-work-hours ranges softly and merges contiguous/overlapping slots', () => {
+    const inside = {
+      startUtc: localDateTimeToUtcIso('2026-12-29', 9 * 60, 'America/Lima'),
+      endUtc: localDateTimeToUtcIso('2026-12-29', 18 * 60, 'America/Lima'),
+    };
+    const late = {
+      startUtc: localDateTimeToUtcIso('2026-12-29', 16 * 60, 'America/Lima'),
+      endUtc: localDateTimeToUtcIso('2026-12-29', 20 * 60, 'America/Lima'),
+    };
+    assert.equal(isRangeOutsideWorkHours(inside.startUtc, inside.endUtc, 'America/Lima', '09:00', '18:00', [1, 2, 3, 4, 5]), false);
+    assert.equal(isRangeOutsideWorkHours(late.startUtc, late.endUtc, 'America/Lima', '09:00', '18:00', [1, 2, 3, 4, 5]), true);
+
+    const merged = mergeUtcSlots([late, inside]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].startUtc, inside.startUtc);
+    assert.equal(merged[0].endUtc, late.endUtc);
   });
 });

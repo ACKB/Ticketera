@@ -10,6 +10,9 @@ export interface AuthenticatedUser extends AccessProfile {
   displayLabel: string;
   currency: string;
   timezone: string;
+  workStartTime: string;
+  workEndTime: string;
+  workDays: number[];
 }
 
 export async function getAuthenticatedUser(
@@ -28,10 +31,13 @@ export async function getAuthenticatedUser(
   const email = authData.user.email.toLowerCase();
   const authId = authData.user.id;
 
+  const userCols =
+    'id, email, full_name, company, job_title, role, organization_id, modules, currency, timezone, work_start_time, work_end_time, work_days, is_active';
+
   // Buscar por auth.uid() primero; respaldo por email si algún perfil antiguo aún difiere
   const { data: byId } = await supabase
     .from('users')
-    .select('id, email, full_name, company, job_title, role, organization_id, modules, currency, timezone, is_active')
+    .select(userCols)
     .eq('id', authId)
     .maybeSingle();
 
@@ -40,7 +46,7 @@ export async function getAuthenticatedUser(
     (
       await supabase
         .from('users')
-        .select('id, email, full_name, company, job_title, role, organization_id, modules, currency, timezone, is_active')
+        .select(userCols)
         .eq('email', email)
         .maybeSingle()
     ).data;
@@ -92,6 +98,11 @@ export async function getAuthenticatedUser(
     modules: Array.from(modSet),
     currency: String(profile.currency ?? 'PEN'),
     timezone: String(profile.timezone ?? 'America/Lima'),
+    workStartTime: String(profile.work_start_time ?? '09:00').slice(0, 5),
+    workEndTime: String(profile.work_end_time ?? '18:00').slice(0, 5),
+    workDays: Array.isArray(profile.work_days)
+      ? profile.work_days.map((d) => Number(d)).filter((d) => Number.isFinite(d))
+      : [1, 2, 3, 4, 5],
   };
 }
 
