@@ -107,6 +107,7 @@ export function ReunionScheduler({
   const [snapStep, setSnapStep] = useState<15 | 30>(30);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [schedulingOverlap, setSchedulingOverlap] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const [resolvedMessageId, setResolvedMessageId] = useState<string | null>(messageId);
@@ -355,6 +356,45 @@ export function ReunionScheduler({
       });
     }
     setDrag(null);
+  };
+
+  const handleScheduleOverlap = async () => {
+    if (liveOverlaps.length === 0 || schedulingOverlap) return;
+    const slot = liveOverlaps[0];
+    setSchedulingOverlap(true);
+    setNotice(null);
+    try {
+      const googleAccessToken =
+        typeof window !== 'undefined'
+          ? sessionStorage.getItem('ticketera_google_provider_token')?.trim() || undefined
+          : undefined;
+      const res = await authFetch('/api/ms-graph/meetings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticketId,
+          subject: `Reunión de soporte (${shortTzLabel(localTimezone)})`,
+          startUtc: slot.startUtc,
+          endUtc: slot.endUtc,
+          googleAccessToken,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data?.meeting) {
+        setNotice({
+          kind: 'err',
+          text: data?.error || 'No se pudo agendar la reunión.',
+        });
+        return;
+      }
+      const modeText = data.meeting.mode === 'live' ? 'en vivo' : 'modo simulado';
+      setNotice({
+        kind: 'ok',
+        text: `Reunión creada (${data.provider} · ${modeText}): ${data.meeting.joinUrl}`,
+      });
+    } finally {
+      setSchedulingOverlap(false);
+    }
   };
 
   const handleSave = async () => {
@@ -872,6 +912,13 @@ export function ReunionScheduler({
                 ({shortTzLabel(localTimezone)})
               </span>
             </div>
+          ) : activeForOverlap.length >= 2 && liveOverlaps.length === 0 ? (
+            <div className="text-amber-700 dark:text-amber-300 font-medium flex items-center gap-1.5 flex-wrap">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                No existe ninguna coincidencia entre todos. Agrega más bloques u otros días para encontrar un horario común.
+              </span>
+            </div>
           ) : (
             <span className="text-[var(--text-muted)]">
               {mySlots.length === 0
@@ -881,11 +928,11 @@ export function ReunionScheduler({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
           {mySlots.length > 0 && (
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || schedulingOverlap}
               onClick={() => {
                 setMySlots([]);
                 setDirty(true);
@@ -895,9 +942,20 @@ export function ReunionScheduler({
               Limpiar
             </button>
           )}
+          {liveOverlaps.length > 0 && (
+            <button
+              type="button"
+              disabled={saving || schedulingOverlap}
+              onClick={handleScheduleOverlap}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-60 shadow-sm"
+            >
+              {schedulingOverlap && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              Confirmar y agendar
+            </button>
+          )}
           <button
             type="button"
-            disabled={saving || loading}
+            disabled={saving || loading || schedulingOverlap}
             onClick={handleSave}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-60 shadow-sm"
           >
