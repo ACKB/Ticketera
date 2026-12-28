@@ -38,7 +38,7 @@ export default function LoginPage() {
         provider: 'google',
         options: {
           redirectTo,
-          scopes: GOOGLE_CALENDAR_SCOPES.join(' '),
+          scopes: [...GOOGLE_CALENDAR_SCOPES, 'https://www.googleapis.com/auth/drive.file'].join(' '),
           queryParams: {
             access_type: 'offline',
             prompt: 'consent',

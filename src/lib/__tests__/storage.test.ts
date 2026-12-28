@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   buildStoragePath,
   getStorageProvider,
+  GOOGLE_DRIVE_SCOPE,
   isSimulatedUrl,
   isStorageConfigured,
   resolveEffectiveStorageProvider,
@@ -15,6 +16,7 @@ import {
 
 const ENV_KEYS = [
   'STORAGE_PROVIDER',
+  'GOOGLE_DRIVE_ACCESS_TOKEN',
   'MS_TENANT_ID',
   'MS_CLIENT_ID',
   'MS_CLIENT_SECRET',
@@ -53,9 +55,13 @@ afterEach(() => {
 });
 
 describe('storage provider configuration', () => {
-  it('defaults to onedrive and supports supabase and r2', () => {
+  it('defaults to onedrive and supports gdrive, supabase and r2', () => {
     clearStorageEnv();
     assert.equal(getStorageProvider(), 'onedrive');
+    assert.equal(GOOGLE_DRIVE_SCOPE, 'https://www.googleapis.com/auth/drive.file');
+
+    process.env.STORAGE_PROVIDER = 'GDRIVE';
+    assert.equal(getStorageProvider(), 'gdrive');
 
     process.env.STORAGE_PROVIDER = 'SUPABASE';
     assert.equal(getStorageProvider(), 'supabase');
@@ -115,6 +121,10 @@ describe('storage provider configuration', () => {
     assert.equal(resolveEffectiveStorageProvider(), 'onedrive');
 
     assert.equal(
+      isSimulatedUrl('https://drive.google.com/simulated/Ticketera/TCK-142/guia.pdf'),
+      true
+    );
+    assert.equal(
       isSimulatedUrl('https://onedrive.live.com/simulated/root:/Ticketera/a/b.md'),
       true
     );
@@ -172,6 +182,125 @@ describe('uploadAttachment simulated fallbacks', () => {
     assert.equal(r2.mode, 'simulated');
     assert.equal(r2.storageProvider, 'r2');
     assert.match(r2.externalItemId, /^sim-r2-/);
+  });
+
+  it('falls back cleanly to simulated mode for gdrive when provider_token is absent', async () => {
+    clearStorageEnv();
+    process.env.STORAGE_PROVIDER = 'gdrive';
+    assert.equal(isStorageConfigured('gdrive'), false);
+
+    const gdrive = await uploadAttachment({
+      org: 'Metalpren PE',
+      ticketNumber: 'TCK-142',
+      fileName: 'guia_okb9.pdf',
+      content: Buffer.from('%PDF-1.7'),
+      mimeType: 'application/pdf',
+    });
+
+    assert.equal(gdrive.mode, 'simulated');
+    assert.equal(gdrive.storageProvider, 'gdrive');
+    assert.equal(gdrive.storagePath, '/Ticketera/TCK-142/guia_okb9.pdf');
+    assert.match(gdrive.externalItemId, /^sim-gdrive-/);
+    assert.match(gdrive.webUrl, /^https:\/\/drive\.google\.com\/simulated\//);
+    assert.deepEqual(gdrive.sharedWith, []);
+    assert.ok(gdrive.reason);
+  });
+});
+
+describe('uploadAttachment live Google Drive adapter (mocked fetch)', () => {
+  it('reuses/creates Ticketera/{ticket_number}, uploads multipart, and shares reader only with participants', async () => {
+    clearStorageEnv();
+    process.env.STORAGE_PROVIDER = 'gdrive';
+
+    const calls: Array<{ url: string; method: string; auth: string | null; body?: string }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = String(url);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      let bodyText: string | undefined;
+      if (typeof init?.body === 'string') {
+        bodyText = init.body;
+      } else if (init?.body instanceof Uint8Array) {
+        bodyText = Buffer.from(init.body).toString('utf8');
+      }
+      calls.push({ url: urlStr, method, auth: headers.get('Authorization'), body: bodyText });
+
+      const decodedUrl = decodeURIComponent(urlStr);
+      if (method === 'GET' && decodedUrl.includes("name='Ticketera'")) {
+        return new Response(JSON.stringify({ files: [{ id: 'folder-root-1', name: 'Ticketera' }] }), {
+          status: 200,
+        });
+      }
+      if (method === 'GET' && decodedUrl.includes("name='TCK-142'")) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (method === 'POST' && urlStr.includes('https://www.googleapis.com/drive/v3/files?fields=id,name')) {
+        return new Response(JSON.stringify({ id: 'folder-tck-142', name: 'TCK-142' }), { status: 200 });
+      }
+      if (method === 'POST' && urlStr.includes('/upload/drive/v3/files?uploadType=multipart')) {
+        return new Response(
+          JSON.stringify({
+            id: 'gdrive-file-987',
+            name: 'guia_okb9.xlsx',
+            webViewLink: 'https://drive.google.com/file/d/gdrive-file-987/view',
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'POST' && urlStr.includes('/drive/v3/files/gdrive-file-987/permissions')) {
+        return new Response(JSON.stringify({ id: 'perm-1' }), { status: 200 });
+      }
+      return new Response('unexpected call', { status: 500 });
+    }) as typeof fetch;
+
+    const result = await uploadAttachment({
+      org: 'Metalpren PE',
+      ticketNumber: 'TCK-142',
+      fileName: 'guia_okb9.xlsx',
+      content: Buffer.from('excel-bytes'),
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      googleAccessToken: 'tok-gdrive-abc',
+      shareWithEmails: [
+        'Cliente@Metalpren.pe',
+        'consultor@soindus.com',
+        'cliente@metalpren.pe', // duplicado -> dedupe
+        'invalido', // sin @ -> ignorar
+      ],
+    });
+
+    assert.equal(result.mode, 'live');
+    assert.equal(result.storageProvider, 'gdrive');
+    assert.equal(result.storagePath, '/Ticketera/TCK-142/guia_okb9.xlsx');
+    assert.equal(result.externalItemId, 'gdrive-file-987');
+    assert.equal(result.webUrl, 'https://drive.google.com/file/d/gdrive-file-987/view');
+    assert.deepEqual(result.sharedWith, ['cliente@metalpren.pe', 'consultor@soindus.com']);
+
+    assert.equal(calls.length, 6);
+    assert.ok(calls.every((c) => c.auth === 'Bearer tok-gdrive-abc'));
+
+    // Folder creation inside root Ticketera folder
+    const folderCreateBody = JSON.parse(calls[2].body ?? '{}');
+    assert.equal(folderCreateBody.name, 'TCK-142');
+    assert.deepEqual(folderCreateBody.parents, ['folder-root-1']);
+
+    // Multipart upload references ticket folder & binary payload
+    assert.ok(calls[3].body?.includes('"parents":["folder-tck-142"]'));
+    assert.ok(calls[3].body?.includes('excel-bytes'));
+
+    // Permissions strictly reader + user for the 2 unique valid participant emails
+    const perm1 = JSON.parse(calls[4].body ?? '{}');
+    const perm2 = JSON.parse(calls[5].body ?? '{}');
+    assert.deepEqual(perm1, {
+      role: 'reader',
+      type: 'user',
+      emailAddress: 'cliente@metalpren.pe',
+    });
+    assert.deepEqual(perm2, {
+      role: 'reader',
+      type: 'user',
+      emailAddress: 'consultor@soindus.com',
+    });
+    assert.ok(calls[4].url.includes('sendNotificationEmail=false'));
   });
 });
 

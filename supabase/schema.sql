@@ -405,7 +405,7 @@ create table if not exists public.ticket_attachments (
   uploaded_by uuid not null references public.users(id) on delete restrict,
   file_name text not null,
   storage_path text not null,
-  storage_provider text not null default 'onedrive' check (storage_provider in ('onedrive', 'supabase', 'r2')),
+  storage_provider text not null default 'onedrive' check (storage_provider in ('gdrive', 'onedrive', 'supabase', 'r2')),
   external_item_id text,
   web_url text,
   mime_type text,

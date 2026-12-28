@@ -93,7 +93,7 @@ export async function POST(
         uploaded_by: senderId,
         file_name: att.name,
         storage_path: att.storagePath || `/Ticketera/general/${ticket.code}/${att.name}`,
-        storage_provider: ['onedrive', 'supabase', 'r2'].includes(att.storageProvider)
+        storage_provider: ['gdrive', 'onedrive', 'supabase', 'r2'].includes(att.storageProvider)
           ? att.storageProvider
           : 'onedrive',
         external_item_id: att.externalItemId || null,

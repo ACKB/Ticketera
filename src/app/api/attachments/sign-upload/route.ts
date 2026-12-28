@@ -123,11 +123,12 @@ export async function POST(req: Request) {
     }
   }
 
+  const googleAccessToken = req.headers.get('x-google-provider-token')?.trim() || undefined;
   return NextResponse.json({
     ok: true,
     mode: 'proxy',
     storageProvider: effectiveProvider,
-    configured: isStorageConfigured(effectiveProvider),
+    configured: isStorageConfigured(effectiveProvider, { googleAccessToken }),
     org: orgName,
     ticketCode: String(ticket.code),
   });

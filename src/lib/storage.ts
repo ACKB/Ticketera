@@ -3,7 +3,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { getAccessToken, getGraphConfig } from './microsoft-graph.ts';
 import { getSupabaseServerClient } from './supabase.ts';
 
-export type StorageProvider = 'onedrive' | 'supabase' | 'r2';
+export type StorageProvider = 'gdrive' | 'onedrive' | 'supabase' | 'r2';
+
+export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 
 export interface UploadAttachmentInput {
   org: string;
@@ -13,21 +15,27 @@ export interface UploadAttachmentInput {
   mimeType?: string;
   /** Override STORAGE_PROVIDER env var if needed */
   provider?: StorageProvider;
+  /** Google OAuth provider_token from Supabase Auth session (scope: drive.file) */
+  googleAccessToken?: string;
+  /** Participant emails allowed to read the uploaded file (used by gdrive) */
+  shareWithEmails?: string[];
 }
 
 export interface StorageUploadResult {
   mode: 'live' | 'simulated';
   storageProvider: StorageProvider;
-  /** Standardized path: /Ticketera/{org}/{ticket_number}/{file_name} */
+  /** Standardized path: /Ticketera/{org}/{ticket_number}/{file_name} (or /Ticketera/{ticket_number}/{file_name} for gdrive) */
   storagePath: string;
   /** Sanitized file name stored remotely */
   fileName: string;
   mimeType: string;
   sizeBytes: number;
-  /** OneDrive/SharePoint driveItem.id, Supabase storage object id/path, or R2 ETag/key */
+  /** Drive fileId, OneDrive/SharePoint driveItem.id, Supabase storage object key, or R2 ETag/key */
   externalItemId: string;
   /** Direct web URL to view/open the file without storing binary bytes in Postgres */
   webUrl: string;
+  /** Emails with which the file was shared (gdrive) */
+  sharedWith?: string[];
   /** Optional diagnostic reason when falling back to simulated mode */
   reason?: string;
 }
@@ -65,6 +73,7 @@ export interface SaveAttachmentMetadataResult {
 }
 
 const VALID_PROVIDERS: ReadonlySet<StorageProvider> = new Set([
+  'gdrive',
   'onedrive',
   'supabase',
   'r2',
@@ -81,7 +90,7 @@ export function getStorageProvider(override?: string): StorageProvider {
     return raw as StorageProvider;
   }
   throw new Error(
-    `Invalid STORAGE_PROVIDER "${raw}". Expected one of: onedrive, supabase, r2.`
+    `Invalid STORAGE_PROVIDER "${raw}". Expected one of: gdrive, onedrive, supabase, r2.`
   );
 }
 
@@ -206,8 +215,20 @@ export function isR2Configured(): boolean {
   );
 }
 
-export function isStorageConfigured(provider?: StorageProvider): boolean {
+export function isGoogleDriveConfigured(googleAccessToken?: string): boolean {
+  return Boolean(
+    googleAccessToken?.trim() || process.env.GOOGLE_DRIVE_ACCESS_TOKEN?.trim()
+  );
+}
+
+export function isStorageConfigured(
+  provider?: StorageProvider,
+  options?: { googleAccessToken?: string }
+): boolean {
   const target = provider ?? getStorageProvider();
+  if (target === 'gdrive') {
+    return isGoogleDriveConfigured(options?.googleAccessToken);
+  }
   if (target === 'onedrive') {
     return getGraphConfig() !== null && resolveOneDriveTarget() !== null;
   }
@@ -215,6 +236,172 @@ export function isStorageConfigured(provider?: StorageProvider): boolean {
     return getSupabaseServerClient() !== null;
   }
   return isR2Configured();
+}
+
+function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function findOrCreateDriveFolder(
+  accessToken: string,
+  folderName: string,
+  parentId?: string
+): Promise<string> {
+  const escaped = escapeDriveQueryValue(folderName);
+  const parentClause = parentId
+    ? `'${escapeDriveQueryValue(parentId)}' in parents`
+    : `'root' in parents`;
+  const q = `mimeType='application/vnd.google-apps.folder' and name='${escaped}' and trashed=false and ${parentClause}`;
+  const listUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1&spaces=drive`;
+
+  const listRes = await fetch(listUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (!listRes.ok) {
+    throw new Error(`Google Drive folder lookup failed: HTTP ${listRes.status}`);
+  }
+
+  const listData = (await listRes.json()) as { files?: Array<{ id?: string }> };
+  const existingId = listData.files?.[0]?.id;
+  if (existingId) return existingId;
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: folderName,
+      mimeType: 'application/vnd.google-apps.folder',
+      ...(parentId ? { parents: [parentId] } : {}),
+    }),
+  });
+
+  if (!createRes.ok) {
+    throw new Error(`Google Drive folder creation failed: HTTP ${createRes.status}`);
+  }
+
+  const created = (await createRes.json()) as { id?: string };
+  if (!created.id) {
+    throw new Error('Google Drive folder creation returned no id.');
+  }
+  return created.id;
+}
+
+async function uploadToGoogleDrive(
+  buffer: Buffer,
+  safeTicket: string,
+  safeFileName: string,
+  mimeType: string,
+  googleAccessToken?: string,
+  shareWithEmails?: string[]
+): Promise<StorageUploadResult> {
+  const storagePath = `/Ticketera/${safeTicket}/${safeFileName}`;
+  const accessToken =
+    googleAccessToken?.trim() || process.env.GOOGLE_DRIVE_ACCESS_TOKEN?.trim() || '';
+
+  if (!accessToken) {
+    return buildSimulatedUpload(
+      'gdrive',
+      storagePath,
+      safeFileName,
+      mimeType,
+      buffer.byteLength,
+      'Missing Google OAuth provider_token (scope: https://www.googleapis.com/auth/drive.file).'
+    );
+  }
+
+  const rootFolderId = await findOrCreateDriveFolder(accessToken, 'Ticketera');
+  const ticketFolderId = await findOrCreateDriveFolder(accessToken, safeTicket, rootFolderId);
+
+  const boundary = `ticketera_${crypto.randomBytes(12).toString('hex')}`;
+  const metadataJson = JSON.stringify({
+    name: safeFileName,
+    parents: [ticketFolderId],
+    mimeType,
+  });
+
+  const headPart = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${metadataJson}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: ${mimeType}\r\n\r\n`,
+    'utf8'
+  );
+  const tailPart = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+  const multipartBody = Buffer.concat([headPart, buffer, tailPart]);
+
+  const uploadRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink,mimeType,size',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+        'Content-Length': String(multipartBody.byteLength),
+      },
+      body: new Uint8Array(multipartBody),
+    }
+  );
+
+  if (!uploadRes.ok) {
+    throw new Error(`Google Drive upload failed: HTTP ${uploadRes.status}`);
+  }
+
+  const uploadedFile = (await uploadRes.json()) as {
+    id?: string;
+    webViewLink?: string;
+  };
+  const fileId = uploadedFile.id ?? '';
+  if (!fileId) {
+    throw new Error('Google Drive upload returned no file id.');
+  }
+
+  const normalizedEmails = Array.from(
+    new Set(
+      (shareWithEmails ?? [])
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.includes('@'))
+    )
+  );
+
+  const sharedWith: string[] = [];
+  for (const emailAddress of normalizedEmails) {
+    const permRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?sendNotificationEmail=false`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'reader',
+          type: 'user',
+          emailAddress,
+        }),
+      }
+    );
+    if (permRes.ok) {
+      sharedWith.push(emailAddress);
+    }
+  }
+
+  return {
+    mode: 'live',
+    storageProvider: 'gdrive',
+    storagePath,
+    fileName: safeFileName,
+    mimeType,
+    sizeBytes: buffer.byteLength,
+    externalItemId: fileId,
+    webUrl: uploadedFile.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`,
+    sharedWith,
+  };
 }
 
 function buildSimulatedUpload(
@@ -227,6 +414,21 @@ function buildSimulatedUpload(
 ): StorageUploadResult {
   const encodedPath = encodeGraphPath(storagePath);
   const slug = crypto.createHash('sha1').update(`${storagePath}:${Date.now()}`).digest('hex').slice(0, 12);
+
+  if (provider === 'gdrive') {
+    return {
+      mode: 'simulated',
+      storageProvider: 'gdrive',
+      storagePath,
+      fileName: safeFileName,
+      mimeType,
+      sizeBytes,
+      externalItemId: `sim-gdrive-${slug}`,
+      webUrl: `https://drive.google.com/simulated/${encodedPath}`,
+      sharedWith: [],
+      reason,
+    };
+  }
 
   if (provider === 'onedrive') {
     const isSharePoint = Boolean(
@@ -662,17 +864,18 @@ async function uploadToR2(
 
 /**
  * Sube un archivo adjunto usando el proveedor activo en STORAGE_PROVIDER
- * (`onedrive` por defecto, `supabase` o `r2`), siempre bajo la ruta:
- *   /Ticketera/{org}/{ticket_number}/{file_name}
+ * (`gdrive`, `onedrive`, `supabase` o `r2`), siempre bajo la ruta:
+ *   - gdrive:   /Ticketera/{ticket_number}/{file_name} (compartido solo con participantes del ticket)
+ *   - otros:    /Ticketera/{org}/{ticket_number}/{file_name}
  *
- * Si faltan credenciales del proveedor (ej. Entra ID para OneDrive/SharePoint),
+ * Si faltan credenciales del proveedor (ej. provider_token de Google o Entra ID),
  * devuelve un resultado limpio en `mode: 'simulated'` sin romper la aplicación.
  */
 export async function uploadAttachment(
   input: UploadAttachmentInput
 ): Promise<StorageUploadResult> {
   const provider = resolveEffectiveStorageProvider(input.provider);
-  const { storagePath, safeFileName } = buildStoragePath(
+  const { storagePath, safeTicket, safeFileName } = buildStoragePath(
     input.org,
     input.ticketNumber,
     input.fileName
@@ -680,6 +883,16 @@ export async function uploadAttachment(
   const mimeType = input.mimeType?.trim() || 'application/octet-stream';
   const buffer = toBuffer(input.content);
 
+  if (provider === 'gdrive') {
+    return uploadToGoogleDrive(
+      buffer,
+      safeTicket,
+      safeFileName,
+      mimeType,
+      input.googleAccessToken,
+      input.shareWithEmails
+    );
+  }
   if (provider === 'onedrive') {
     return uploadToOneDrive(buffer, storagePath, safeFileName, mimeType);
   }

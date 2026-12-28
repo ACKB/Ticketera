@@ -241,6 +241,14 @@ export default function InboxPage() {
 
     try {
       const supabase = getSupabaseBrowserClient();
+      const googleProviderToken =
+        typeof window !== 'undefined'
+          ? sessionStorage.getItem('ticketera_google_provider_token')?.trim() || ''
+          : '';
+      const googleHeaders: Record<string, string> = googleProviderToken
+        ? { 'x-google-provider-token': googleProviderToken }
+        : {};
+
       for (const f of files) {
         const mimeType = resolveMimeType(f);
         let textContent: string | undefined;
@@ -250,7 +258,7 @@ export default function InboxPage() {
 
         const signRes = await authFetch('/api/attachments/sign-upload', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...googleHeaders },
           body: JSON.stringify({
             ticketId: activeTicket.id,
             fileName: f.name,
@@ -295,7 +303,11 @@ export default function InboxPage() {
           fd.append('org', signData.org || activeTicket.org);
           fd.append('ticketNumber', signData.ticketCode || activeTicket.code);
           if (textContent) fd.append('extractedText', textContent);
-          const upRes = await authFetch('/api/attachments/upload', { method: 'POST', body: fd });
+          const upRes = await authFetch('/api/attachments/upload', {
+            method: 'POST',
+            headers: googleHeaders,
+            body: fd,
+          });
           const upData = await upRes.json().catch(() => null);
           if (!upRes.ok || !upData?.ok || !upData?.upload) {
             throw new Error(

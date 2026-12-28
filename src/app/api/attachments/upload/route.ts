@@ -16,11 +16,12 @@ import {
   type StorageProvider,
 } from '@/lib/storage';
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const googleAccessToken = req.headers.get('x-google-provider-token')?.trim() || undefined;
     const provider = getStorageProvider();
     const effectiveProvider = resolveEffectiveStorageProvider();
-    const configured = isStorageConfigured(effectiveProvider);
+    const configured = isStorageConfigured(effectiveProvider, { googleAccessToken });
     return NextResponse.json({
       provider,
       effectiveProvider,
@@ -55,6 +56,13 @@ export async function POST(req: Request) {
         ? (providerRaw.trim().toLowerCase() as StorageProvider)
         : undefined;
     const provider = resolveEffectiveStorageProvider(providerOverride);
+    const googleAccessToken =
+      req.headers.get('x-google-provider-token')?.trim() ||
+      (typeof formData.get('googleAccessToken') === 'string'
+        ? String(formData.get('googleAccessToken')).trim()
+        : '') ||
+      undefined;
+    let shareWithEmails: string[] = [];
 
     if (typeof ticketId === 'string' && ticketId.trim()) {
       const supabase = getSupabaseServerClient();
@@ -62,7 +70,7 @@ export async function POST(req: Request) {
         const [{ data: ticket }, participantTicketIds] = await Promise.all([
           supabase
             .from('tickets')
-            .select('id, code, organization_id, assigned_to, organizations(name)')
+            .select('id, code, organization_id, assigned_to, created_by, organizations(name)')
             .eq('id', ticketId.trim())
             .maybeSingle(),
           getParticipantTicketIds(user.id),
@@ -86,6 +94,40 @@ export async function POST(req: Request) {
         const orgRel = ticket.organizations as { name?: string } | Array<{ name?: string }> | null;
         org = Array.isArray(orgRel) ? orgRel[0]?.name || org : orgRel?.name || org;
         ticketNumber = String(ticket.code || ticketNumber);
+
+        // Para Google Drive, compartir ÚNICAMENTE con los participantes del chat de este ticket
+        if (provider === 'gdrive') {
+          const [{ data: participants }, { data: msgSenders }] = await Promise.all([
+            supabase
+              .from('ticket_participants')
+              .select('user_id')
+              .eq('ticket_id', ticket.id),
+            supabase
+              .from('ticket_messages')
+              .select('sender_id')
+              .eq('ticket_id', ticket.id),
+          ]);
+          const participantUserIds = Array.from(
+            new Set(
+              [
+                ticket.created_by ? String(ticket.created_by) : '',
+                ticket.assigned_to ? String(ticket.assigned_to) : '',
+                ...(participants ?? []).map((p) => String(p.user_id ?? '')),
+                ...(msgSenders ?? []).map((m) => String(m.sender_id ?? '')),
+              ].filter((uid) => Boolean(uid) && uid !== user.id)
+            )
+          );
+          if (participantUserIds.length > 0) {
+            const { data: emailRows } = await supabase
+              .from('users')
+              .select('email')
+              .in('id', participantUserIds)
+              .eq('is_active', true);
+            shareWithEmails = (emailRows ?? [])
+              .map((r) => String(r.email ?? '').trim().toLowerCase())
+              .filter((email) => email.includes('@'));
+          }
+        }
       }
     }
 
@@ -97,6 +139,8 @@ export async function POST(req: Request) {
       content: bytes,
       mimeType: file.type || 'application/octet-stream',
       provider,
+      googleAccessToken,
+      shareWithEmails,
     };
 
     if (typeof ticketId === 'string' && ticketId.trim()) {
