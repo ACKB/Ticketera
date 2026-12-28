@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AppShell } from '@/components/AppShell';
 import { Sparkles, CheckCircle2 } from 'lucide-react';
 
@@ -12,12 +12,56 @@ export default function SetupPage() {
   const [defaultTimezone, setDefaultTimezone] = useState('America/Lima');
   const [workStart, setWorkStart] = useState('09:00');
   const [workEnd, setWorkEnd] = useState('18:00');
+  const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  useEffect(() => {
+    fetch('/api/settings', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (!data?.settings) return;
+        const s = data.settings;
+        setCompanyName(s.company_name ?? 'Ticketera Consultoría SAP');
+        setPrefix(s.ticket_prefix ?? 'TCK');
+        setPrimaryColor(s.primary_color ?? '#4f46e5');
+        setDefaultCurrency(s.default_currency ?? 'PEN');
+        setDefaultTimezone(s.default_timezone ?? 'America/Lima');
+        setWorkStart(String(s.default_work_start_time ?? '09:00').slice(0, 5));
+        setWorkEnd(String(s.default_work_end_time ?? '18:00').slice(0, 5));
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaved(true);
-    setTimeout(() => setSaved(false), 3500);
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          company_name: companyName,
+          ticket_prefix: prefix,
+          primary_color: primaryColor,
+          default_currency: defaultCurrency,
+          default_timezone: defaultTimezone,
+          default_work_start_time: workStart,
+          default_work_end_time: workEnd,
+          setup_completed: true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setError(data?.error ?? 'No se pudo guardar en Supabase.');
+      } else {
+        setSaved(true);
+        setTimeout(() => setSaved(false), 3500);
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -38,7 +82,7 @@ export default function SetupPage() {
             <div>
               <h2 className="text-base font-semibold">Configuración de tu instancia</h2>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Personaliza branding, moneda base, prefijo de tickets, zona horaria y preset de estados SAP.
+                Personaliza branding, moneda base, prefijo de tickets, zona horaria y preset de estados SAP. Los cambios se guardan directo en Supabase.
               </p>
             </div>
 
@@ -135,22 +179,25 @@ export default function SetupPage() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between pt-2">
-              {saved ? (
+            <div className="flex items-center justify-between gap-2 pt-2">
+              {error ? (
+                <span className="text-xs text-rose-600">{error}</span>
+              ) : saved ? (
                 <span className="inline-flex items-center gap-1.5 text-sm text-emerald-600 dark:text-emerald-400 font-medium">
                   <CheckCircle2 className="h-4 w-4" />
-                  Configuración guardada (demo local)
+                  Guardado en Supabase
                 </span>
               ) : (
                 <span className="text-xs text-[var(--text-muted)]">
-                  Fase 1 · Conectará a `app_settings` en Supabase
+                  Conectado a <code className="font-mono">app_settings</code>
                 </span>
               )}
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium transition-colors"
+                disabled={saving}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium transition-colors disabled:opacity-60"
               >
-                Guardar configuración
+                {saving ? 'Guardando...' : 'Guardar configuración'}
               </button>
             </div>
           </form>

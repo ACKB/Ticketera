@@ -1,9 +1,5 @@
 import { NextResponse } from 'next/server';
-import {
-  DEMO_CONSULTANTS_LIST,
-  getConsultantHoursView,
-  logConsultantHours,
-} from '@/lib/hours-data';
+import { getConsultantHoursView, logConsultantHours } from '@/lib/hours-data';
 import type { WorkType } from '@/lib/types';
 
 const ALLOWED_WORK_TYPES: ReadonlySet<WorkType> = new Set([
@@ -21,12 +17,12 @@ const ALLOWED_WORK_TYPES: ReadonlySet<WorkType> = new Set([
  */
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
-  const consultantId = searchParams.get('consultantId')?.trim() || DEMO_CONSULTANTS_LIST[0].id;
-  const view = await getConsultantHoursView(consultantId);
+  const requestedId = searchParams.get('consultantId')?.trim() || undefined;
+  const view = await getConsultantHoursView(requestedId);
 
   return NextResponse.json({
-    consultantId,
-    consultants: DEMO_CONSULTANTS_LIST,
+    consultantId: view.consultantId,
+    consultants: view.consultants,
     tickets: view.tickets,
     entries: view.entries,
     dataSource: view.dataSource,
@@ -35,10 +31,7 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   const body = await req.json().catch(() => ({}));
-  const consultantId =
-    typeof body?.consultantId === 'string' && body.consultantId.trim()
-      ? body.consultantId.trim()
-      : DEMO_CONSULTANTS_LIST[0].id;
+  const consultantId = typeof body?.consultantId === 'string' ? body.consultantId.trim() : '';
   const ticketId = typeof body?.ticketId === 'string' ? body.ticketId.trim() : '';
   const workDate =
     typeof body?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.workDate)
@@ -51,8 +44,11 @@ export async function POST(req: Request) {
   const hoursActual = Number(body?.hoursActual);
   const notes = typeof body?.notes === 'string' ? body.notes : undefined;
 
-  if (!ticketId) {
-    return NextResponse.json({ ok: false, error: 'ticketId es requerido.' }, { status: 400 });
+  if (!consultantId || !ticketId) {
+    return NextResponse.json(
+      { ok: false, error: 'consultantId y ticketId son requeridos.' },
+      { status: 400 }
+    );
   }
 
   // Ignorar cualquier intento del cliente por enviar hoursBillable o approvalStatus

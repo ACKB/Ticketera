@@ -135,6 +135,7 @@ create table if not exists public.organizations (
   name text not null,
   currency text not null default 'USD',
   timezone text not null default 'America/Lima',
+  hourly_rate numeric(10,2) not null default 0 check (hourly_rate >= 0),
   is_active boolean not null default true,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
@@ -152,6 +153,8 @@ create table if not exists public.users (
   id uuid primary key default gen_random_uuid(),
   email text not null unique,
   full_name text not null,
+  company text,
+  job_title text,
   role public.user_role not null default 'client',
   organization_id uuid references public.organizations(id) on delete set null,
   currency text not null default 'USD',
@@ -224,6 +227,7 @@ create table if not exists public.tickets (
   description text not null default '',
   ticket_type public.ticket_type not null default 'REQ',
   module_code text references public.sap_modules(code) on delete set null,
+  priority text not null default 'MEDIUM' check (priority in ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')),
   status_id uuid not null references public.workflow_statuses(id) on delete restrict,
   organization_id uuid not null references public.organizations(id) on delete restrict,
   assigned_to uuid references public.users(id) on delete set null,
@@ -243,6 +247,7 @@ create table if not exists public.tickets (
 
 create index if not exists idx_tickets_org_archived on public.tickets(organization_id, is_archived);
 create index if not exists idx_tickets_status on public.tickets(status_id);
+create index if not exists idx_tickets_priority on public.tickets(priority);
 create index if not exists idx_tickets_assigned on public.tickets(assigned_to);
 create index if not exists idx_tickets_parent on public.tickets(parent_ticket_id);
 create index if not exists idx_tickets_approval_status on public.tickets(approval_status);

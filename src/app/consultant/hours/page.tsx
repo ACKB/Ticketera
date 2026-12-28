@@ -24,7 +24,7 @@ interface ConsultantOption {
 
 export default function ConsultantHoursPage() {
   const [consultants, setConsultants] = useState<ConsultantOption[]>([]);
-  const [consultantId, setConsultantId] = useState('c-armando');
+  const [consultantId, setConsultantId] = useState('');
   const [tickets, setTickets] = useState<ConsultantTicketSummary[]>([]);
   const [entries, setEntries] = useState<ConsultantTimeEntryView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -37,15 +37,16 @@ export default function ConsultantHoursPage() {
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const loadData = useCallback(async (activeId: string) => {
+  const loadData = useCallback(async (activeId?: string) => {
     setLoading(true);
     try {
-      const res = await fetch(
-        `/api/consultant/hours?consultantId=${encodeURIComponent(activeId)}`,
-        { cache: 'no-store' }
-      );
+      const qs = activeId ? `?consultantId=${encodeURIComponent(activeId)}` : '';
+      const res = await fetch(`/api/consultant/hours${qs}`, { cache: 'no-store' });
       const data = await res.json();
       setConsultants(data.consultants ?? []);
+      if (data.consultantId && data.consultantId !== activeId) {
+        setConsultantId(data.consultantId);
+      }
       const nextTickets: ConsultantTicketSummary[] = data.tickets ?? [];
       setTickets(nextTickets);
       setEntries(data.entries ?? []);
@@ -58,7 +59,7 @@ export default function ConsultantHoursPage() {
   }, []);
 
   useEffect(() => {
-    loadData(consultantId);
+    loadData(consultantId || undefined);
   }, [consultantId, loadData]);
 
   const handleSubmit = async (e: React.FormEvent) => {

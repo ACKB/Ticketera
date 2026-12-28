@@ -130,16 +130,21 @@ export default function TicketDetailPage({
     try {
       const start = new Date(Date.now() + 86400_000);
       const end = new Date(start.getTime() + meetingMinutes * 60_000);
+      const googleAccessToken =
+        typeof window !== 'undefined'
+          ? sessionStorage.getItem('ticketera_google_provider_token') || undefined
+          : undefined;
       const res = await fetch('/api/ms-graph/meetings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ticketId: id,
-          ticketCode: id.toUpperCase(),
-          subject: `[${id.toUpperCase()}] Revisión soporte SAP`,
+          ticketCode: record?.code ?? id.toUpperCase(),
+          subject: `[${record?.code ?? id.toUpperCase()}] Revisión soporte SAP`,
           startUtc: start.toISOString(),
           endUtc: end.toISOString(),
           attendeeEmails: ['armando.koo@soindus.com', 'carlos.vega@soindus.com', 'rudi.ulloa@metalpren.pe'],
+          googleAccessToken,
         }),
       });
       const data = await res.json();

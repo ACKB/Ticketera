@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { Archive, Search, GitBranch, Clock, ExternalLink } from 'lucide-react';
@@ -12,56 +12,29 @@ interface ArchivedTicket {
   org: string;
   module: string;
   type: 'REQ' | 'FUNC' | 'GUIA';
-  closedAt: string;
+  updatedAt: string;
   billableHours: number;
   realHours: number;
-  currency: 'PEN' | 'USD' | 'CLP';
 }
 
-const ARCHIVED_MOCK: ArchivedTicket[] = [
-  {
-    id: 't-closed-101',
-    code: 'TCK-101',
-    title: 'Cierre de orden interna CO período 11',
-    org: 'Metalpren PE',
-    module: 'CO',
-    type: 'FUNC',
-    closedAt: '2026-12-10',
-    billableHours: 2.5,
-    realHours: 2.0,
-    currency: 'PEN',
-  },
-  {
-    id: 't-closed-098',
-    code: 'TCK-098',
-    title: 'Guía de usuario para carga masiva FI-GL',
-    org: 'Metalpren CL',
-    module: 'FI',
-    type: 'GUIA',
-    closedAt: '2026-12-04',
-    billableHours: 1.5,
-    realHours: 1.5,
-    currency: 'CLP',
-  },
-  {
-    id: 't-closed-094',
-    code: 'TCK-094',
-    title: 'Ajuste de estrategia de liberación MM pedidos',
-    org: 'NGR',
-    module: 'MM',
-    type: 'REQ',
-    closedAt: '2026-11-28',
-    billableHours: 4.0,
-    realHours: 3.5,
-    currency: 'USD',
-  },
-];
-
 export default function ArchivedPage() {
+  const [tickets, setTickets] = useState<ArchivedTicket[]>([]);
+  const [orgs, setOrgs] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [orgFilter, setOrgFilter] = useState('ALL');
+  const [loading, setLoading] = useState(true);
 
-  const filtered = ARCHIVED_MOCK.filter((t) => {
+  useEffect(() => {
+    fetch('/api/tickets?archived=true', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        setTickets(data?.tickets ?? []);
+        setOrgs((data?.organizations ?? []).map((o: { name: string }) => o.name));
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  const filtered = tickets.filter((t) => {
     const matchesOrg = orgFilter === 'ALL' || t.org === orgFilter;
     const q = query.trim().toLowerCase();
     const matchesQ =
@@ -116,52 +89,58 @@ export default function ArchivedPage() {
               className="px-3 py-2 text-sm rounded-lg border border-[var(--border)] bg-[var(--surface)]"
             >
               <option value="ALL">Todas las carteras</option>
-              <option value="Metalpren PE">Metalpren PE</option>
-              <option value="Metalpren CL">Metalpren CL</option>
-              <option value="NGR">NGR</option>
+              {orgs.map((name) => (
+                <option key={name} value={name}>{name}</option>
+              ))}
             </select>
           </div>
 
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden divide-y divide-[var(--border)]">
-            {filtered.map((t) => (
-              <div
-                key={t.id}
-                className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--surface-muted)]/60 transition-colors"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                      {t.code}
-                    </span>
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--surface-muted)] font-medium">
-                      {t.module}
-                    </span>
-                    <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium">
-                      {t.type}
-                    </span>
-                    <span className="text-xs text-[var(--text-muted)]">
-                      {t.org} · Cerrado {t.closedAt}
-                    </span>
-                  </div>
-                  <div className="text-sm font-medium truncate">{t.title}</div>
-                </div>
-                <div className="flex items-center gap-4 shrink-0 text-xs">
-                  <div className="flex items-center gap-1 text-[var(--text-muted)]">
-                    <Clock className="h-3.5 w-3.5" />
-                    <span>Fact: <strong>{t.billableHours.toFixed(1)}h</strong></span>
-                    <span className="opacity-60">/ Real: {t.realHours.toFixed(1)}h</span>
-                  </div>
-                  <Link
-                    href={`/tickets/${t.id}`}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border)] hover:bg-[var(--surface)] font-medium"
-                  >
-                    Ver
-                    <ExternalLink className="h-3 w-3" />
-                  </Link>
-                </div>
+            {loading ? (
+              <div className="p-8 text-center text-sm text-[var(--text-muted)]">
+                Cargando tickets archivados desde Supabase...
               </div>
-            ))}
-            {filtered.length === 0 && (
+            ) : (
+              filtered.map((t) => (
+                <div
+                  key={t.id}
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[var(--surface-muted)]/60 transition-colors"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                        {t.code}
+                      </span>
+                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--surface-muted)] font-medium">
+                        {t.module}
+                      </span>
+                      <span className="text-[11px] px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium">
+                        {t.type}
+                      </span>
+                      <span className="text-xs text-[var(--text-muted)]">
+                        {t.org} · {t.updatedAt ? t.updatedAt.slice(0, 10) : ''}
+                      </span>
+                    </div>
+                    <div className="text-sm font-medium truncate">{t.title}</div>
+                  </div>
+                  <div className="flex items-center gap-4 shrink-0 text-xs">
+                    <div className="flex items-center gap-1 text-[var(--text-muted)]">
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>Fact: <strong>{t.billableHours.toFixed(1)}h</strong></span>
+                      <span className="opacity-60">/ Real: {t.realHours.toFixed(1)}h</span>
+                    </div>
+                    <Link
+                      href={`/tickets/${t.id}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border)] hover:bg-[var(--surface)] font-medium"
+                    >
+                      Ver
+                      <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  </div>
+                </div>
+              ))
+            )}
+            {!loading && filtered.length === 0 && (
               <div className="p-8 text-center text-sm text-[var(--text-muted)]">
                 No se encontraron tickets archivados con ese filtro.
               </div>
