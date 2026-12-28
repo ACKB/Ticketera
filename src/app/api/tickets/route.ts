@@ -17,6 +17,10 @@ import {
   isSimulatedUrl,
   stripLeadingSlash,
 } from '@/lib/storage';
+import {
+  extractGoogleDriveFileId,
+  getGoogleDrivePreviewUrls,
+} from '@/lib/chat-helpers';
 
 function formatUserLabel(u: {
   full_name?: string | null;
@@ -59,7 +63,7 @@ export async function GET(req: Request) {
       creator:users!tickets_created_by_fkey(id, full_name, company, job_title, role, email),
       ticket_messages(
         id, body, message_type, created_at, sender_id,
-        sender:users!ticket_messages_sender_id_fkey(id, full_name, company, job_title, role),
+        sender:users!ticket_messages_sender_id_fkey(id, full_name, company, job_title, role, email),
         ticket_attachments(id, file_name, storage_path, storage_provider, external_item_id, web_url, mime_type, size_bytes, extracted_text)
       )
       `
@@ -129,7 +133,14 @@ export async function GET(req: Request) {
       rawMessages.sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')));
 
       const messages = rawMessages.map((m) => {
-        const sender = m.sender as { full_name?: string; company?: string; job_title?: string; role?: string } | null;
+        const sender = m.sender as {
+          id?: string;
+          full_name?: string;
+          company?: string;
+          job_title?: string;
+          role?: string;
+          email?: string;
+        } | null;
         const msgType = String(m.message_type ?? 'text');
         const senderRole: 'client' | 'consultant' | 'system' =
           msgType === 'system' || msgType === 'meeting_poll'
@@ -140,6 +151,8 @@ export async function GET(req: Request) {
         const rawAtts = (Array.isArray(m.ticket_attachments) ? m.ticket_attachments : []) as Array<Record<string, unknown>>;
         return {
           id: String(m.id),
+          senderId: String(m.sender_id ?? sender?.id ?? ''),
+          senderEmail: String(sender?.email ?? '').trim().toLowerCase(),
           sender: msgType === 'system' ? 'Sistema / Laya AI' : formatUserLabel(sender),
           role: senderRole,
           text: String(m.body ?? ''),
@@ -152,11 +165,18 @@ export async function GET(req: Request) {
             : '',
           createdAt: String(m.created_at ?? ''),
           attachments: rawAtts.map((a) => {
+            const attId = String(a.id);
             const storageProvider = String(a.storage_provider ?? 'onedrive');
             const storagePath = String(a.storage_path ?? '');
             const extId = String(a.external_item_id ?? '');
             const rawWebUrl = typeof a.web_url === 'string' ? a.web_url : '';
             const extractedText = typeof a.extracted_text === 'string' ? a.extracted_text : '';
+
+            const driveFileId =
+              storageProvider === 'gdrive' || /drive\.google\.com/i.test(rawWebUrl)
+                ? extractGoogleDriveFileId({ externalItemId: extId, webUrl: rawWebUrl })
+                : null;
+            const driveUrls = driveFileId ? getGoogleDrivePreviewUrls(driveFileId) : null;
 
             const signedUrl =
               storageProvider === 'supabase' && !extId.startsWith('sim-') && storagePath
@@ -166,10 +186,10 @@ export async function GET(req: Request) {
             const dataUrl = extractedText
               ? 'data:text/plain;charset=utf-8,' + encodeURIComponent(extractedText)
               : '';
-            const resolvedUrl = signedUrl || validWebUrl || dataUrl;
+            const resolvedUrl = signedUrl || validWebUrl || driveUrls?.viewUrl || dataUrl;
 
             return {
-              id: String(a.id),
+              id: attId,
               name: String(a.file_name ?? 'archivo'),
               size: Number(a.size_bytes ?? 0),
               type: String(a.mime_type ?? 'application/octet-stream'),
@@ -177,6 +197,15 @@ export async function GET(req: Request) {
               textContent: extractedText || undefined,
               storageProvider,
               storagePath,
+              externalItemId: extId || undefined,
+              ...(driveFileId && driveUrls
+                ? {
+                    proxyUrl: `/api/attachments/${encodeURIComponent(attId)}/content`,
+                    thumbnailUrl: driveUrls.thumbnailUrl,
+                    embedUrl: driveUrls.embedPreviewUrl,
+                    downloadUrl: driveUrls.downloadUrl,
+                  }
+                : {}),
               unavailable: !resolvedUrl,
             };
           }),

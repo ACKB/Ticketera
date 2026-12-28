@@ -4,8 +4,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { FileViewerModal, type ChatAttachment } from '@/components/FileViewerModal';
-import { authFetch, type ClientUserProfile } from '@/lib/auth-client';
-import { getSupabaseBrowserClient } from '@/lib/supabase';
+import { DriveAttachmentThumb } from '@/components/DriveAttachmentThumb';
+import { authFetch, getAccessToken, type ClientUserProfile } from '@/lib/auth-client';
+import {
+  formatBytes,
+  isImageAttachment,
+  isOwnMessage,
+  isTextAttachment,
+} from '@/lib/chat-helpers';
 import {
   Search,
   Send,
@@ -19,6 +25,8 @@ import {
   FileText,
   Plus,
   X,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
 
 type Priority = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
@@ -32,11 +40,27 @@ const PRIORITY_META: Record<Priority, { label: string; className: string }> = {
 
 interface InboxMessage {
   id: string;
+  senderId?: string;
+  senderEmail?: string;
   sender: string;
   role: 'client' | 'consultant' | 'system';
   text: string;
   time: string;
   attachments?: ChatAttachment[];
+}
+
+interface PendingAttachment {
+  id: string;
+  file: File;
+  name: string;
+  size: number;
+  mimeType: string;
+  previewUrl?: string;
+  status: 'pending' | 'uploading' | 'done' | 'error';
+  progress: number;
+  loadedBytes: number;
+  totalBytes: number;
+  error?: string;
 }
 
 interface InboxTicket {
@@ -103,8 +127,19 @@ export default function InboxPage() {
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
   const [viewerFile, setViewerFile] = useState<ChatAttachment | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFilesRef = useRef<PendingAttachment[]>([]);
+  pendingFilesRef.current = pendingFiles;
+
+  useEffect(() => {
+    return () => {
+      for (const item of pendingFilesRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
 
   // Modal de nuevo ticket
   const [showNewModal, setShowNewModal] = useState(false);
@@ -169,43 +204,6 @@ export default function InboxPage() {
 
   const consultants = users.filter((u) => ['consultant', 'admin', 'dispatcher'].includes(u.role));
 
-  const handleSend = async (
-    uploadedAttachments?: Array<
-      ChatAttachment & {
-        storageProvider?: string;
-        storagePath?: string;
-        externalItemId?: string;
-        webUrl?: string;
-      }
-    >
-  ) => {
-    if (!activeTicket) return;
-    if (!draft.trim() && (!uploadedAttachments || uploadedAttachments.length === 0)) return;
-    setSending(true);
-    try {
-      const isMeetingCmd = draft.trim().startsWith('/reunion');
-      const textToSend = isMeetingCmd
-        ? 'Tarjeta /reunion creada: Jueves — Coincidencia sugerida 11:00–12:00 Perú / 13:00–14:00 Chile.'
-        : draft.trim() || `Archivo adjunto: ${uploadedAttachments?.map((a) => a.name).join(', ')}`;
-
-      const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: textToSend,
-          messageType: isMeetingCmd ? 'meeting_poll' : 'text',
-          attachments: uploadedAttachments,
-        }),
-      });
-      if (res.ok) {
-        setDraft('');
-        await loadInbox(activeTicket.id);
-      }
-    } finally {
-      setSending(false);
-    }
-  };
-
   const resolveMimeType = (file: File): string => {
     if (file.type && file.type.trim()) return file.type;
     const lower = file.name.toLowerCase();
@@ -218,19 +216,97 @@ export default function InboxPage() {
     return 'application/octet-stream';
   };
 
-  const isTextPreviewable = (name: string, mime: string): boolean =>
-    mime.startsWith('text/') ||
-    mime.includes('json') ||
-    mime.includes('xml') ||
-    /\.(ts|tsx|js|jsx|py|sql|abap|sh|md|markdown|csv|txt|json|yml|yaml|env|log)$/i.test(name);
+  const updatePendingFile = (id: string, patch: Partial<PendingAttachment>) => {
+    setPendingFiles((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    );
+  };
 
-  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const removePendingFile = (id: string) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const clearAllPendingFiles = () => {
+    setPendingFiles((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+  };
+
+  const xhrUpload = (params: {
+    url: string;
+    method: 'POST' | 'PUT';
+    body: FormData;
+    headers?: Record<string, string>;
+    fallbackTotal: number;
+    onProgress: (loaded: number, total: number, pct: number) => void;
+  }): Promise<{ status: number; responseText: string }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(params.method, params.url, true);
+      if (params.headers) {
+        for (const [k, v] of Object.entries(params.headers)) {
+          if (v) xhr.setRequestHeader(k, v);
+        }
+      }
+      xhr.upload.onprogress = (evt) => {
+        const total = evt.lengthComputable && evt.total > 0 ? evt.total : params.fallbackTotal;
+        const loaded = Math.min(evt.loaded, total || evt.loaded);
+        const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+        params.onProgress(loaded, total, pct);
+      };
+      xhr.onload = () => {
+        resolve({ status: xhr.status, responseText: xhr.responseText || '' });
+      };
+      xhr.onerror = () => {
+        reject(new Error('Error de red durante la subida del archivo.'));
+      };
+      xhr.onabort = () => {
+        reject(new Error('Subida cancelada.'));
+      };
+      xhr.send(params.body);
+    });
+
+  // Al seleccionar archivos, SOLO se preparan en la vista previa (NO se envían automáticamente)
+  const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     if (files.length === 0 || !activeTicket) return;
 
-    setUploading(true);
     setUploadError(null);
-    const uploaded: Array<
+    const staged: PendingAttachment[] = files.map((f) => {
+      const mimeType = resolveMimeType(f);
+      const isImg = isImageAttachment({ name: f.name, type: mimeType });
+      return {
+        id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file: f,
+        name: f.name,
+        size: f.size,
+        mimeType,
+        previewUrl: isImg ? URL.createObjectURL(f) : undefined,
+        status: 'pending',
+        progress: 0,
+        loadedBytes: 0,
+        totalBytes: f.size,
+      };
+    });
+
+    setPendingFiles((prev) => [...prev, ...staged]);
+    e.target.value = '';
+  };
+
+  const handleSend = async () => {
+    if (!activeTicket || sending || uploading) return;
+    if (!draft.trim() && pendingFiles.length === 0) return;
+
+    setSending(true);
+    setUploadError(null);
+    const uploadedAttachments: Array<
       ChatAttachment & {
         storageProvider?: string;
         storagePath?: string;
@@ -240,105 +316,208 @@ export default function InboxPage() {
     > = [];
 
     try {
-      const supabase = getSupabaseBrowserClient();
-      const googleProviderToken =
-        typeof window !== 'undefined'
-          ? sessionStorage.getItem('ticketera_google_provider_token')?.trim() || ''
-          : '';
-      const googleHeaders: Record<string, string> = googleProviderToken
-        ? { 'x-google-provider-token': googleProviderToken }
-        : {};
+      if (pendingFiles.length > 0) {
+        setUploading(true);
+        const accessToken = await getAccessToken();
+        const googleProviderToken =
+          typeof window !== 'undefined'
+            ? sessionStorage.getItem('ticketera_google_provider_token')?.trim() || ''
+            : '';
+        const googleHeaders: Record<string, string> = googleProviderToken
+          ? { 'x-google-provider-token': googleProviderToken }
+          : {};
 
-      for (const f of files) {
-        const mimeType = resolveMimeType(f);
-        let textContent: string | undefined;
-        if (isTextPreviewable(f.name, mimeType) && f.size <= 100_000) {
-          textContent = await f.text().catch(() => undefined);
-        }
+        for (const item of pendingFiles) {
+          const f = item.file;
+          updatePendingFile(item.id, {
+            status: 'uploading',
+            progress: 0,
+            loadedBytes: 0,
+            totalBytes: f.size,
+            error: undefined,
+          });
 
-        const signRes = await authFetch('/api/attachments/sign-upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...googleHeaders },
-          body: JSON.stringify({
-            ticketId: activeTicket.id,
-            fileName: f.name,
-            mimeType,
-            sizeBytes: f.size,
-          }),
-        });
-        const signData = await signRes.json().catch(() => null);
-        if (!signRes.ok || !signData?.ok) {
-          throw new Error(
-            signData?.error || `No se pudo preparar la subida de "${f.name}" (HTTP ${signRes.status}).`
-          );
-        }
+          try {
+            let textContent: string | undefined;
+            if (isTextAttachment({ name: f.name, type: item.mimeType }) && f.size <= 100_000) {
+              textContent = await f.text().catch(() => undefined);
+            }
 
-        if (signData.mode === 'direct_supabase') {
-          if (!supabase) {
-            throw new Error('Cliente de Supabase no disponible en el navegador.');
-          }
-          const { data: upData, error: upErr } = await supabase.storage
-            .from(signData.bucket)
-            .uploadToSignedUrl(signData.objectKey, signData.token, f, {
-              contentType: mimeType,
+            const signRes = await authFetch('/api/attachments/sign-upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...googleHeaders },
+              body: JSON.stringify({
+                ticketId: activeTicket.id,
+                fileName: f.name,
+                mimeType: item.mimeType,
+                sizeBytes: f.size,
+              }),
             });
-          if (upErr) {
-            throw new Error(`Error al subir "${f.name}": ${upErr.message}`);
+            const signData = await signRes.json().catch(() => null);
+            if (!signRes.ok || !signData?.ok) {
+              throw new Error(
+                signData?.error || `No se pudo preparar la subida (HTTP ${signRes.status}).`
+              );
+            }
+
+            if (signData.mode === 'direct_supabase') {
+              const supaFd = new FormData();
+              supaFd.append('cacheControl', '3600');
+              supaFd.append('', f);
+
+              const xhrRes = await xhrUpload({
+                url: signData.signedUrl,
+                method: 'PUT',
+                body: supaFd,
+                headers: { 'x-upsert': 'true' },
+                fallbackTotal: f.size,
+                onProgress: (loaded, total, pct) => {
+                  updatePendingFile(item.id, {
+                    status: 'uploading',
+                    loadedBytes: loaded,
+                    totalBytes: total,
+                    progress: pct,
+                  });
+                },
+              });
+
+              if (xhrRes.status < 200 || xhrRes.status >= 300) {
+                let errMsg = `HTTP ${xhrRes.status}`;
+                try {
+                  const parsed = JSON.parse(xhrRes.responseText) as { message?: string; error?: string };
+                  if (parsed.message || parsed.error) errMsg = parsed.message || parsed.error || errMsg;
+                } catch {
+                  // keep HTTP code
+                }
+                throw new Error(`Error al subir "${f.name}": ${errMsg}`);
+              }
+
+              updatePendingFile(item.id, {
+                status: 'done',
+                progress: 100,
+                loadedBytes: f.size,
+                totalBytes: f.size,
+              });
+
+              uploadedAttachments.push({
+                id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                name: signData.fileName || f.name,
+                size: f.size,
+                type: item.mimeType,
+                url: '',
+                textContent,
+                storageProvider: 'supabase',
+                storagePath: signData.storagePath,
+                externalItemId: signData.objectKey,
+              });
+            } else {
+              const fd = new FormData();
+              fd.append('file', f);
+              fd.append('ticketId', activeTicket.id);
+              fd.append('org', signData.org || activeTicket.org);
+              fd.append('ticketNumber', signData.ticketCode || activeTicket.code);
+              if (textContent) fd.append('extractedText', textContent);
+
+              const headers: Record<string, string> = { ...googleHeaders };
+              if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+
+              const xhrRes = await xhrUpload({
+                url: '/api/attachments/upload',
+                method: 'POST',
+                body: fd,
+                headers,
+                fallbackTotal: f.size,
+                onProgress: (loaded, total, pct) => {
+                  updatePendingFile(item.id, {
+                    status: 'uploading',
+                    loadedBytes: loaded,
+                    totalBytes: total,
+                    progress: pct,
+                  });
+                },
+              });
+
+              let upData: {
+                ok?: boolean;
+                error?: string;
+                upload?: {
+                  fileName?: string;
+                  webUrl?: string;
+                  storageProvider?: string;
+                  storagePath?: string;
+                  externalItemId?: string;
+                };
+              } | null = null;
+              try {
+                upData = JSON.parse(xhrRes.responseText);
+              } catch {
+                upData = null;
+              }
+
+              if (xhrRes.status < 200 || xhrRes.status >= 300 || !upData?.ok || !upData?.upload) {
+                throw new Error(
+                  upData?.error || `Error al subir "${f.name}" (HTTP ${xhrRes.status}).`
+                );
+              }
+
+              updatePendingFile(item.id, {
+                status: 'done',
+                progress: 100,
+                loadedBytes: f.size,
+                totalBytes: f.size,
+              });
+
+              uploadedAttachments.push({
+                id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                name: upData.upload.fileName || f.name,
+                size: f.size,
+                type: item.mimeType,
+                url: upData.upload.webUrl || '',
+                textContent,
+                storageProvider: upData.upload.storageProvider || 'onedrive',
+                storagePath: upData.upload.storagePath,
+                externalItemId: upData.upload.externalItemId,
+                webUrl: upData.upload.webUrl,
+              });
+            }
+          } catch (fileErr) {
+            const msg = fileErr instanceof Error ? fileErr.message : 'Error al subir el archivo.';
+            updatePendingFile(item.id, { status: 'error', error: msg });
+            throw fileErr;
           }
-          uploaded.push({
-            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            name: signData.fileName || f.name,
-            size: f.size,
-            type: mimeType,
-            url: '',
-            textContent,
-            storageProvider: 'supabase',
-            storagePath: signData.storagePath,
-            externalItemId: upData?.path || signData.objectKey,
-          });
-        } else {
-          const fd = new FormData();
-          fd.append('file', f);
-          fd.append('ticketId', activeTicket.id);
-          fd.append('org', signData.org || activeTicket.org);
-          fd.append('ticketNumber', signData.ticketCode || activeTicket.code);
-          if (textContent) fd.append('extractedText', textContent);
-          const upRes = await authFetch('/api/attachments/upload', {
-            method: 'POST',
-            headers: googleHeaders,
-            body: fd,
-          });
-          const upData = await upRes.json().catch(() => null);
-          if (!upRes.ok || !upData?.ok || !upData?.upload) {
-            throw new Error(
-              upData?.error || `Error al subir "${f.name}" (HTTP ${upRes.status}).`
-            );
-          }
-          uploaded.push({
-            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            name: upData.upload.fileName || f.name,
-            size: f.size,
-            type: mimeType,
-            url: upData.upload.webUrl || '',
-            textContent,
-            storageProvider: upData.upload.storageProvider || 'onedrive',
-            storagePath: upData.upload.storagePath,
-            externalItemId: upData.upload.externalItemId,
-            webUrl: upData.upload.webUrl,
-          });
         }
+        setUploading(false);
       }
 
-      if (uploaded.length > 0) {
-        await handleSend(uploaded);
+      const isMeetingCmd = draft.trim().startsWith('/reunion');
+      const textToSend = isMeetingCmd
+        ? 'Tarjeta /reunion creada: Jueves — Coincidencia sugerida 11:00–12:00 Perú / 13:00–14:00 Chile.'
+        : draft.trim() || `Archivo adjunto: ${uploadedAttachments.map((a) => a.name).join(', ')}`;
+
+      const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: textToSend,
+          messageType: isMeetingCmd ? 'meeting_poll' : 'text',
+          attachments: uploadedAttachments.length > 0 ? uploadedAttachments : undefined,
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || 'No se pudo guardar el mensaje.');
       }
+
+      setDraft('');
+      clearAllPendingFiles();
+      await loadInbox(activeTicket.id);
     } catch (err) {
       setUploadError(
-        err instanceof Error ? err.message : 'No se pudo subir el archivo adjunto.'
+        err instanceof Error ? err.message : 'No se pudo enviar el mensaje o archivo.'
       );
     } finally {
       setUploading(false);
-      e.target.value = '';
+      setSending(false);
     }
   };
 
@@ -618,60 +797,70 @@ export default function InboxPage() {
             </header>
 
             <div className="flex-1 overflow-y-auto p-3.5 md:p-5 space-y-3">
-              {activeTicket.messages.map((m) => (
-                <div
-                  key={m.id}
-                  className={`flex ${
-                    m.role === 'consultant'
-                      ? 'justify-end'
-                      : m.role === 'system'
-                      ? 'justify-center'
-                      : 'justify-start'
-                  }`}
-                >
-                  {m.role === 'system' ? (
-                    <div className="max-w-lg rounded-lg border border-indigo-500/20 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
-                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                      <span>{m.text}</span>
-                    </div>
-                  ) : (
-                    <div
-                      className={`max-w-[85%] md:max-w-md rounded-2xl px-3.5 py-2.5 text-sm shadow-sm space-y-2 ${
-                        m.role === 'consultant'
-                          ? 'bg-indigo-600 text-white rounded-br-sm'
-                          : 'bg-[var(--surface)] border border-[var(--border)] rounded-bl-sm'
-                      }`}
-                    >
-                      <div className="text-[10px] opacity-80 font-medium">
-                        {m.sender} · {m.time}
+              {activeTicket.messages.map((m) => {
+                const isMine = isOwnMessage(m, currentUser);
+                return (
+                  <div
+                    key={m.id}
+                    className={`flex ${
+                      m.role === 'system'
+                        ? 'justify-center'
+                        : isMine
+                        ? 'justify-end'
+                        : 'justify-start'
+                    }`}
+                  >
+                    {m.role === 'system' ? (
+                      <div className="max-w-lg rounded-lg border border-indigo-500/20 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200 flex items-center gap-2">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                        <span>{m.text}</span>
                       </div>
-                      <p className="leading-relaxed">{m.text}</p>
-                      {m.attachments && m.attachments.length > 0 && (
-                        <div className="space-y-1 pt-0.5">
-                          {m.attachments.map((att) => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              onClick={() => setViewerFile(att)}
-                              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-left transition-colors ${
-                                m.role === 'consultant'
-                                  ? 'bg-white/15 hover:bg-white/25 text-white'
-                                  : 'bg-[var(--surface-muted)] hover:bg-[var(--border)]/60 text-[var(--text)]'
-                              }`}
-                            >
-                              <FileText className="h-3.5 w-3.5 shrink-0" />
-                              <span className="truncate flex-1">{att.name}</span>
-                              <span className="text-[10px] opacity-80 shrink-0">
-                                {att.unavailable && !att.textContent ? 'Sin respaldo' : 'Ver'}
-                              </span>
-                            </button>
-                          ))}
+                    ) : (
+                      <div
+                        className={`max-w-[85%] md:max-w-md rounded-2xl px-3.5 py-2.5 text-sm shadow-sm space-y-2 ${
+                          isMine
+                            ? 'bg-indigo-600 text-white rounded-br-sm'
+                            : 'bg-[var(--surface)] border border-[var(--border)] rounded-bl-sm'
+                        }`}
+                      >
+                        <div className="text-[10px] opacity-80 font-medium">
+                          {m.sender} · {m.time}
                         </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
+                        <p className="leading-relaxed whitespace-pre-wrap break-words">{m.text}</p>
+                        {m.attachments && m.attachments.length > 0 && (
+                          <div className="space-y-1.5 pt-0.5">
+                            {m.attachments.map((att) => (
+                              <div key={att.id} className="space-y-1">
+                                {isImageAttachment(att) && (!att.unavailable || att.storageProvider === 'gdrive') && (
+                                  <DriveAttachmentThumb
+                                    file={att}
+                                    onClick={() => setViewerFile(att)}
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setViewerFile(att)}
+                                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-left transition-colors ${
+                                    isMine
+                                      ? 'bg-white/15 hover:bg-white/25 text-white'
+                                      : 'bg-[var(--surface-muted)] hover:bg-[var(--border)]/60 text-[var(--text)]'
+                                  }`}
+                                >
+                                  <FileText className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate flex-1">{att.name}</span>
+                                  <span className="text-[10px] opacity-80 shrink-0">
+                                    {att.unavailable && !att.textContent ? 'Sin respaldo' : 'Ver'}
+                                  </span>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <div className="p-2.5 md:p-3 border-t border-[var(--border)] bg-[var(--surface)] shrink-0 space-y-2">
@@ -688,11 +877,110 @@ export default function InboxPage() {
                   </button>
                 </div>
               )}
-              {uploading && (
-                <div className="text-[11px] text-indigo-600 dark:text-indigo-400 px-1">
-                  Subiendo archivo adjunto...
+
+              {pendingFiles.length > 0 && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                  {pendingFiles.map((item) => {
+                    const statusLabel =
+                      item.status === 'uploading'
+                        ? 'Subiendo...'
+                        : item.status === 'done'
+                        ? 'Subido'
+                        : item.status === 'error'
+                        ? 'Error'
+                        : 'Listo para enviar';
+                    const barColor =
+                      item.status === 'done'
+                        ? 'bg-emerald-500'
+                        : item.status === 'error'
+                        ? 'bg-rose-500'
+                        : 'bg-indigo-600';
+                    const total = item.totalBytes || item.size;
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/60 p-2 space-y-1.5"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          {item.previewUrl ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={item.previewUrl}
+                              alt={item.name}
+                              className="h-10 w-10 rounded-md object-cover border border-[var(--border)] shrink-0"
+                            />
+                          ) : (
+                            <div className="h-10 w-10 rounded-md bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                              <FileText className="h-4 w-4" />
+                            </div>
+                          )}
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium truncate">{item.name}</span>
+                              <span
+                                className={`inline-flex items-center gap-1 text-[10px] font-medium shrink-0 ${
+                                  item.status === 'done'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : item.status === 'error'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : item.status === 'uploading'
+                                    ? 'text-indigo-600 dark:text-indigo-400'
+                                    : 'text-[var(--text-muted)]'
+                                }`}
+                              >
+                                {item.status === 'uploading' && (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                )}
+                                {item.status === 'done' && (
+                                  <CheckCircle2 className="h-3 w-3" />
+                                )}
+                                {statusLabel}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)] font-mono mt-0.5">
+                              <span>
+                                {item.status === 'uploading' || item.status === 'done'
+                                  ? `${formatBytes(item.loadedBytes)} / ${formatBytes(total)}`
+                                  : formatBytes(item.size)}
+                              </span>
+                              {(item.status === 'uploading' || item.status === 'done') && (
+                                <span>{item.progress}%</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={uploading || sending}
+                            onClick={() => removePendingFile(item.id)}
+                            aria-label={`Quitar ${item.name}`}
+                            className="p-1 rounded-md hover:bg-[var(--border)]/60 text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-40 shrink-0"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        {(item.status === 'uploading' || item.status === 'done' || item.status === 'error') && (
+                          <div className="h-1.5 w-full rounded-full bg-[var(--border)]/60 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-150 ${barColor}`}
+                              style={{ width: `${item.status === 'error' ? 100 : item.progress}%` }}
+                            />
+                          </div>
+                        )}
+                        {item.error && (
+                          <div className="text-[10px] text-rose-600 dark:text-rose-400 truncate">
+                            {item.error}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
+
               <div className="flex items-center gap-1.5 md:gap-2">
                 <input
                   ref={fileInputRef}
@@ -722,17 +1010,26 @@ export default function InboxPage() {
                 <input
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-                  placeholder="Mensaje o /reunion..."
+                  onKeyDown={(e) => e.key === 'Enter' && !e.shiftKey && handleSend()}
+                  placeholder={
+                    pendingFiles.length > 0
+                      ? 'Añade un comentario o caption...'
+                      : 'Mensaje o /reunion...'
+                  }
                   className="flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-[var(--border)] bg-[var(--surface-muted)]/50 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <button
                   type="button"
-                  disabled={sending}
+                  disabled={sending || uploading || (!draft.trim() && pendingFiles.length === 0)}
                   onClick={() => handleSend()}
-                  className="p-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors shrink-0 disabled:opacity-60"
+                  aria-label="Enviar mensaje"
+                  className="p-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition-colors shrink-0 disabled:opacity-50"
                 >
-                  <Send className="h-4 w-4" />
+                  {sending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Send className="h-4 w-4" />
+                  )}
                 </button>
               </div>
             </div>
