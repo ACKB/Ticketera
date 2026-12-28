@@ -67,6 +67,32 @@ export async function POST(
   // Usar SIEMPRE el usuario autenticado verificado por JWT
   const senderId = user.id;
 
+  const rawMeta =
+    body?.metadata && typeof body.metadata === 'object'
+      ? (body.metadata as Record<string, unknown>)
+      : {};
+  const requiredUserIds = Array.isArray(rawMeta.requiredUserIds)
+    ? Array.from(
+        new Set(
+          rawMeta.requiredUserIds.filter(
+            (v): v is string => typeof v === 'string' && UUID_RE.test(v)
+          )
+        )
+      )
+    : undefined;
+  const metadata =
+    messageType === 'meeting_poll' && requiredUserIds
+      ? { requiredUserIds }
+      : {};
+
+  // Garantizar que quien participa en el chat figure en ticket_participants
+  await supabase
+    .from('ticket_participants')
+    .upsert(
+      { ticket_id: ticket.id, user_id: senderId, added_by: senderId },
+      { onConflict: 'ticket_id,user_id', ignoreDuplicates: true }
+    );
+
   const { data: insertedMsg, error: msgErr } = await supabase
     .from('ticket_messages')
     .insert({
@@ -74,8 +100,9 @@ export async function POST(
       sender_id: senderId,
       message_type: messageType,
       body: text || `Archivo adjunto: ${attachments.map((a: { name?: string }) => a.name ?? 'archivo').join(', ')}`,
+      metadata,
     })
-    .select('id, ticket_id, body, message_type, created_at')
+    .select('id, ticket_id, body, message_type, metadata, created_at')
     .single();
 
   if (msgErr || !insertedMsg) {

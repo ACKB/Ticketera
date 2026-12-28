@@ -11,6 +11,7 @@ import {
   isRangeOutsideWorkHours,
   mergeUtcSlots,
   getDateKeyInTimezone,
+  calculateRequiredAndOptionalOverlaps,
 } from '../timezone.ts';
 
 describe('isWithinWorkHours', () => {
@@ -153,5 +154,60 @@ describe('vertical calendar drag helpers', () => {
     assert.equal(merged.length, 1);
     assert.equal(merged[0].startUtc, inside.startUtc);
     assert.equal(merged[0].endUtc, late.endUtc);
+  });
+
+  it('requires all mandatory attendees to overlap and surfaces optional bonus windows', () => {
+    // Missing required attendee -> no overlap yet
+    const missing = calculateRequiredAndOptionalOverlaps([
+      {
+        userId: 'req-1',
+        isRequired: true,
+        slots: [{ startUtc: '2026-12-29T15:00:00.000Z', endUtc: '2026-12-29T19:00:00.000Z' }],
+      },
+      { userId: 'req-2', isRequired: true, slots: [] },
+      {
+        userId: 'opt-1',
+        isRequired: false,
+        slots: [{ startUtc: '2026-12-29T16:00:00.000Z', endUtc: '2026-12-29T18:00:00.000Z' }],
+      },
+    ]);
+    assert.equal(missing.requiredOverlaps.length, 0);
+    assert.deepEqual(missing.missingRequiredUserIds, ['req-2']);
+
+    // Both required overlap 16:00-19:00Z; optional overlaps 17:00-18:00Z as bonus; opt-2 misses completely
+    const matched = calculateRequiredAndOptionalOverlaps([
+      {
+        userId: 'req-1',
+        isRequired: true,
+        slots: [{ startUtc: '2026-12-29T15:00:00.000Z', endUtc: '2026-12-29T19:00:00.000Z' }],
+      },
+      {
+        userId: 'req-2',
+        isRequired: true,
+        slots: [{ startUtc: '2026-12-29T16:00:00.000Z', endUtc: '2026-12-29T20:00:00.000Z' }],
+      },
+      {
+        userId: 'opt-1',
+        isRequired: false,
+        slots: [{ startUtc: '2026-12-29T17:00:00.000Z', endUtc: '2026-12-29T18:00:00.000Z' }],
+      },
+      {
+        userId: 'opt-2',
+        isRequired: false,
+        slots: [{ startUtc: '2026-12-29T12:00:00.000Z', endUtc: '2026-12-29T13:00:00.000Z' }],
+      },
+    ]);
+    assert.deepEqual(matched.missingRequiredUserIds, []);
+    assert.equal(matched.requiredOverlaps.length, 1);
+    assert.equal(matched.requiredOverlaps[0].startUtc, '2026-12-29T16:00:00.000Z');
+    assert.equal(matched.requiredOverlaps[0].endUtc, '2026-12-29T19:00:00.000Z');
+    assert.deepEqual(matched.requiredOverlaps[0].matchedOptionalUserIds, ['opt-1']);
+    assert.deepEqual(matched.requiredOverlaps[0].optionalBonusWindows, [
+      {
+        startUtc: '2026-12-29T17:00:00.000Z',
+        endUtc: '2026-12-29T18:00:00.000Z',
+        optionalUserIds: ['opt-1'],
+      },
+    ]);
   });
 });

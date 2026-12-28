@@ -135,6 +135,19 @@ export default function InboxPage() {
     ticketId: string;
     messageId: string | null;
   } | null>(null);
+  const [newReunionModal, setNewReunionModal] = useState<{
+    ticketId: string;
+    participants: Array<{
+      userId: string;
+      fullName: string;
+      label: string;
+      timezone: string;
+    }>;
+    requiredIds: string[];
+    loading: boolean;
+    creating: boolean;
+    error: string | null;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFilesRef = useRef<PendingAttachment[]>([]);
   pendingFilesRef.current = pendingFiles;
@@ -309,6 +322,12 @@ export default function InboxPage() {
   const handleSend = async () => {
     if (!activeTicket || sending || uploading) return;
     if (!draft.trim() && pendingFiles.length === 0) return;
+
+    if (pendingFiles.length === 0 && draft.trim().startsWith('/reunion')) {
+      setDraft('');
+      await openNewReunionSetup(activeTicket.id);
+      return;
+    }
 
     setSending(true);
     setUploadError(null);
@@ -534,43 +553,120 @@ export default function InboxPage() {
     }
   };
 
-  const handleOpenReunion = async () => {
-    if (!activeTicket || sending) return;
-    const existingPoll = [...activeTicket.messages]
-      .reverse()
-      .find((m) => m.messageType === 'meeting_poll');
-    if (existingPoll) {
-      setReunionModal({ ticketId: activeTicket.id, messageId: existingPoll.id });
+  const openNewReunionSetup = async (ticketId: string) => {
+    setUploadError(null);
+    setNewReunionModal({
+      ticketId,
+      participants: [],
+      requiredIds: [],
+      loading: true,
+      creating: false,
+      error: null,
+    });
+    try {
+      const res = await authFetch(
+        `/api/meetings/availability?ticketId=${encodeURIComponent(ticketId)}&previewParticipants=1`
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'No se pudieron cargar los participantes del chat.');
+      }
+      const list: Array<{
+        userId: string;
+        fullName: string;
+        label: string;
+        timezone: string;
+      }> = Array.isArray(data.participants)
+        ? data.participants.map((p: Record<string, unknown>) => ({
+            userId: String(p.userId ?? ''),
+            fullName: String(p.fullName ?? 'Participante'),
+            label: String(p.label ?? p.fullName ?? 'Participante'),
+            timezone: String(p.timezone ?? 'America/Lima'),
+          }))
+        : [];
+      setNewReunionModal({
+        ticketId,
+        participants: list.filter((p) => p.userId),
+        requiredIds: list.map((p) => p.userId).filter(Boolean),
+        loading: false,
+        creating: false,
+        error: null,
+      });
+    } catch (err) {
+      setNewReunionModal((prev) =>
+        prev && prev.ticketId === ticketId
+          ? {
+              ...prev,
+              loading: false,
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'No se pudieron cargar los participantes del ticket.',
+            }
+          : prev
+      );
+    }
+  };
+
+  const toggleNewReunionRequired = (userId: string) => {
+    setNewReunionModal((prev) => {
+      if (!prev) return prev;
+      const exists = prev.requiredIds.includes(userId);
+      const next = exists
+        ? prev.requiredIds.filter((id) => id !== userId)
+        : [...prev.requiredIds, userId];
+      return { ...prev, requiredIds: next, error: null };
+    });
+  };
+
+  const handleConfirmNewReunion = async () => {
+    if (!newReunionModal || newReunionModal.creating || newReunionModal.loading) return;
+    if (newReunionModal.requiredIds.length === 0) {
+      setNewReunionModal((prev) =>
+        prev ? { ...prev, error: 'Selecciona al menos 1 asistente obligatorio.' } : prev
+      );
       return;
     }
 
-    setSending(true);
-    setUploadError(null);
+    const { ticketId, requiredIds } = newReunionModal;
+    setNewReunionModal((prev) => (prev ? { ...prev, creating: true, error: null } : prev));
     try {
-      const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
+      const res = await authFetch(`/api/tickets/${encodeURIComponent(ticketId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text: 'Encuesta /reunion abierta — desliza en el calendario vertical para marcar tus horas disponibles.',
           messageType: 'meeting_poll',
+          metadata: { requiredUserIds: requiredIds },
         }),
       });
       const msgData = await res.json().catch(() => null);
       if (!res.ok || !msgData?.message?.id) {
         throw new Error(msgData?.error || 'No se pudo abrir el coordinador /reunion.');
       }
-      await loadInbox(activeTicket.id);
+      await loadInbox(ticketId);
+      setNewReunionModal(null);
       setReunionModal({
-        ticketId: activeTicket.id,
+        ticketId,
         messageId: String(msgData.message.id),
       });
     } catch (err) {
-      setUploadError(
-        err instanceof Error ? err.message : 'No se pudo abrir el calendario /reunion.'
+      setNewReunionModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              creating: false,
+              error:
+                err instanceof Error ? err.message : 'No se pudo crear la encuesta /reunion.',
+            }
+          : prev
       );
-    } finally {
-      setSending(false);
     }
+  };
+
+  const handleOpenReunion = async () => {
+    if (!activeTicket || sending || uploading) return;
+    await openNewReunionSetup(activeTicket.id);
   };
 
   const handlePriorityChange = async (next: Priority) => {
@@ -1209,6 +1305,131 @@ export default function InboxPage() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal Nueva reunión — Asistentes obligatorios vs. opcionales */}
+      {newReunionModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => !newReunionModal.creating && setNewReunionModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Calendar className="h-4 w-4 text-indigo-600 shrink-0" />
+                <h2 className="font-semibold text-base">Nueva reunión — Asistentes</h2>
+              </div>
+              <button
+                type="button"
+                disabled={newReunionModal.creating}
+                onClick={() => setNewReunionModal(null)}
+                aria-label="Cerrar selector de asistentes"
+                className="p-1 rounded hover:bg-[var(--surface-muted)] disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+              Solo se muestran los participantes incluidos en este ticket/chat. La coincidencia
+              exigirá que estén disponibles todos los <strong>obligatorios</strong> y marcará como{' '}
+              <strong>bonus</strong> si también coinciden los opcionales.
+            </p>
+
+            {newReunionModal.loading ? (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--text-muted)]">
+                <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                Cargando participantes del chat...
+              </div>
+            ) : newReunionModal.participants.length === 0 ? (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                No hay participantes registrados en este ticket todavía.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                {newReunionModal.participants.map((p) => {
+                  const isReq = newReunionModal.requiredIds.includes(p.userId);
+                  return (
+                    <button
+                      key={p.userId}
+                      type="button"
+                      disabled={newReunionModal.creating}
+                      onClick={() => toggleNewReunionRequired(p.userId)}
+                      className={`w-full flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                        isReq
+                          ? 'border-indigo-500/50 bg-indigo-500/10'
+                          : 'border-[var(--border)] bg-[var(--surface-muted)]/40 hover:bg-[var(--surface-muted)]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium truncate">{p.label}</div>
+                        <div className="text-[11px] text-[var(--text-muted)] truncate">
+                          Zona horaria: {p.timezone}
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                          isReq
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-transparent text-[var(--text-muted)] border-[var(--border)]'
+                        }`}
+                      >
+                        {isReq ? 'Obligatorio' : 'Opcional'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {newReunionModal.error && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                {newReunionModal.error}
+              </div>
+            )}
+
+            {!newReunionModal.loading &&
+              newReunionModal.participants.length > 0 &&
+              newReunionModal.requiredIds.length === 0 && (
+                <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Debes marcar al menos 1 asistente obligatorio para calcular coincidencias.
+                </div>
+              )}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {newReunionModal.requiredIds.length} oblig. ·{' '}
+                {Math.max(0, newReunionModal.participants.length - newReunionModal.requiredIds.length)} opc.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={newReunionModal.creating}
+                  onClick={() => setNewReunionModal(null)}
+                  className="px-3 py-2 rounded-lg border border-[var(--border)] text-xs font-medium disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    newReunionModal.loading ||
+                    newReunionModal.creating ||
+                    newReunionModal.requiredIds.length === 0
+                  }
+                  onClick={handleConfirmNewReunion}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {newReunionModal.creating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {newReunionModal.creating ? 'Creando...' : 'Crear y abrir calendario'}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

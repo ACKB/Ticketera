@@ -434,3 +434,104 @@ export function formatSlotTimeInTimezone(
   });
   return `${fmt.format(new Date(startUtc))}–${fmt.format(new Date(endUtc))}`;
 }
+
+export interface AttendeeAvailability extends ParticipantSlots {
+  isRequired: boolean;
+}
+
+export interface OptionalBonusWindow extends TimeSlotUtc {
+  optionalUserIds: string[];
+}
+
+export interface DetailedOverlapSlot extends TimeSlotUtc {
+  requiredUserIds: string[];
+  matchedOptionalUserIds: string[];
+  optionalBonusWindows: OptionalBonusWindow[];
+}
+
+export interface MeetingOverlapResult {
+  requiredOverlaps: DetailedOverlapSlot[];
+  missingRequiredUserIds: string[];
+  requiredUserIds: string[];
+  optionalUserIds: string[];
+}
+
+/**
+ * Computes exact UTC intersections requiring ALL `isRequired: true` attendees to overlap.
+ * If any required attendee has no availability blocks yet, `requiredOverlaps` is empty
+ * and `missingRequiredUserIds` lists who still needs to respond.
+ * Optional attendees overlapping inside each required window are surfaced as bonus info.
+ */
+export function calculateRequiredAndOptionalOverlaps(
+  attendees: AttendeeAvailability[]
+): MeetingOverlapResult {
+  const required = attendees.filter((a) => a.isRequired);
+  const optional = attendees.filter((a) => !a.isRequired);
+
+  const requiredUserIds = required.map((r) => r.userId);
+  const optionalUserIds = optional.map((o) => o.userId);
+  const missingRequiredUserIds = required
+    .filter((r) => r.slots.length === 0)
+    .map((r) => r.userId);
+
+  if (required.length === 0 || missingRequiredUserIds.length > 0) {
+    return {
+      requiredOverlaps: [],
+      missingRequiredUserIds,
+      requiredUserIds,
+      optionalUserIds,
+    };
+  }
+
+  const baseOverlaps = findExactOverlaps(
+    required.map((r) => ({ userId: r.userId, slots: r.slots }))
+  );
+
+  const requiredOverlaps: DetailedOverlapSlot[] = baseOverlaps.map((win) => {
+    const winStart = Date.parse(win.startUtc);
+    const winEnd = Date.parse(win.endUtc);
+    const matchedOptionalUserIds: string[] = [];
+    const optionalBonusWindows: OptionalBonusWindow[] = [];
+
+    for (const opt of optional) {
+      const clipped = opt.slots
+        .map((s) => ({
+          startMs: Math.max(winStart, Date.parse(s.startUtc)),
+          endMs: Math.min(winEnd, Date.parse(s.endUtc)),
+        }))
+        .filter((s) => Number.isFinite(s.startMs) && Number.isFinite(s.endMs) && s.endMs > s.startMs);
+
+      if (clipped.length === 0) continue;
+      matchedOptionalUserIds.push(opt.userId);
+
+      const mergedOpt = mergeUtcSlots(
+        clipped.map((s) => ({
+          startUtc: new Date(s.startMs).toISOString(),
+          endUtc: new Date(s.endMs).toISOString(),
+        }))
+      );
+      for (const m of mergedOpt) {
+        optionalBonusWindows.push({
+          startUtc: m.startUtc,
+          endUtc: m.endUtc,
+          optionalUserIds: [opt.userId],
+        });
+      }
+    }
+
+    return {
+      startUtc: win.startUtc,
+      endUtc: win.endUtc,
+      requiredUserIds: [...requiredUserIds],
+      matchedOptionalUserIds,
+      optionalBonusWindows,
+    };
+  });
+
+  return {
+    requiredOverlaps,
+    missingRequiredUserIds: [],
+    requiredUserIds,
+    optionalUserIds,
+  };
+}

@@ -380,6 +380,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: error?.message ?? 'Error al crear ticket' }, { status: 500 });
   }
 
+  const initialParticipants = Array.from(
+    new Set([createdBy, ...(assignedTo ? [assignedTo] : [])])
+  ).map((uid) => ({
+    ticket_id: created.id,
+    user_id: uid,
+    added_by: createdBy,
+  }));
+  await supabase
+    .from('ticket_participants')
+    .upsert(initialParticipants, { onConflict: 'ticket_id,user_id', ignoreDuplicates: true });
+
   if (description) {
     await supabase.from('ticket_messages').insert({
       ticket_id: created.id,
