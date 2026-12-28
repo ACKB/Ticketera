@@ -177,6 +177,25 @@ create index if not exists idx_users_role on public.users(role);
 create index if not exists idx_users_org on public.users(organization_id);
 create index if not exists idx_users_modules_gin on public.users using gin(modules);
 
+-- Optional normalized M:N assignment tables (kept alongside users.organization_id & users.modules)
+create table if not exists public.user_organization_assignments (
+  user_id uuid not null references public.users(id) on delete cascade,
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  created_at timestamptz not null default timezone('utc', now()),
+  primary key (user_id, organization_id)
+);
+
+create index if not exists idx_user_org_assignments_org on public.user_organization_assignments(organization_id);
+
+create table if not exists public.user_modules (
+  user_id uuid not null references public.users(id) on delete cascade,
+  module_code text not null references public.sap_modules(code) on delete cascade,
+  created_at timestamptz not null default timezone('utc', now()),
+  primary key (user_id, module_code)
+);
+
+create index if not exists idx_user_modules_module on public.user_modules(module_code);
+
 drop trigger if exists trg_users_updated_at on public.users;
 create trigger trg_users_updated_at
   before update on public.users

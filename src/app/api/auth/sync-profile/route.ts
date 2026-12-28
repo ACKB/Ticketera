@@ -41,6 +41,7 @@ export async function POST(req: Request) {
   const { data: created, error: insertErr } = await supabase
     .from('users')
     .insert({
+      id: authData.user.id,
       email,
       full_name: fullName,
       company: 'Externo',
