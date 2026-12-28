@@ -1,7 +1,16 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import { isAdminRole } from '@/lib/rbac';
 
-export async function GET() {
+export async function GET(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -22,6 +31,12 @@ export async function GET() {
 }
 
 export async function PATCH(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede modificar los ajustes de la instancia.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -56,6 +71,12 @@ export async function PATCH(req: Request) {
 }
 
 export async function POST(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede crear estados del flujo.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -100,6 +121,12 @@ export async function POST(req: Request) {
 }
 
 export async function PUT(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede actualizar estados del flujo.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -130,6 +157,12 @@ export async function PUT(req: Request) {
 }
 
 export async function DELETE(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede eliminar estados del flujo.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });

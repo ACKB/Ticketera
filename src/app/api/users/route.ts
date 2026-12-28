@@ -1,8 +1,20 @@
 import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import { isAdminRole, isManagerRole } from '@/lib/rbac';
 
-export async function GET() {
+export async function GET(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isManagerRole(user.role)) {
+    return forbiddenResponse('Solo admin o dispatcher pueden listar usuarios.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -27,6 +39,12 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede crear usuarios.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -97,10 +115,30 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 400 });
   }
 
+  if (organizationId && created?.id) {
+    await supabase
+      .from('user_organization_assignments')
+      .upsert({ user_id: created.id, organization_id: organizationId }, { onConflict: 'user_id,organization_id' });
+  }
+  if (modules.length > 0 && created?.id) {
+    await supabase
+      .from('user_modules')
+      .upsert(
+        modules.map((m: string) => ({ user_id: created.id, module_code: m })),
+        { onConflict: 'user_id,module_code' }
+      );
+  }
+
   return NextResponse.json({ ok: true, user: created }, { status: 201 });
 }
 
 export async function PATCH(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isAdminRole(user.role)) {
+    return forbiddenResponse('Solo admin puede generar accesos temporales.');
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });

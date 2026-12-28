@@ -5,6 +5,12 @@ import {
   reviewManagerTicketHours,
 } from '@/lib/hours-data';
 import { calculateTicketMargin } from '@/lib/hours';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import { isManagerRole } from '@/lib/rbac';
 import type { ApprovalStatus } from '@/lib/types';
 
 const ALLOWED_STATUS: ReadonlySet<ApprovalStatus> = new Set([
@@ -14,9 +20,16 @@ const ALLOWED_STATUS: ReadonlySet<ApprovalStatus> = new Set([
 ]);
 
 /**
- * Endpoint de margen y aprobación para admin / dispatcher (/tickets/[id] y /reports).
+ * Endpoint exclusivo de margen y aprobación para admin / dispatcher (/tickets/[id] y /reports).
+ * Consultores y clientes reciben 403 Forbidden.
  */
 export async function GET(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isManagerRole(user.role)) {
+    return forbiddenResponse('Solo admin o dispatcher pueden ver reportes de margen y tarifas.');
+  }
+
   const { searchParams } = new URL(req.url);
   const ticketId = searchParams.get('ticketId')?.trim();
 
@@ -53,6 +66,12 @@ export async function GET(req: Request) {
 }
 
 export async function PATCH(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+  if (!isManagerRole(user.role)) {
+    return forbiddenResponse('Solo admin o dispatcher pueden aprobar o ajustar horas.');
+  }
+
   const body = await req.json().catch(() => ({}));
   const ticketId = typeof body?.ticketId === 'string' ? body.ticketId.trim() : '';
   if (!ticketId) {

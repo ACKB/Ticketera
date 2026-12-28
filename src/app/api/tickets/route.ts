@@ -1,5 +1,17 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  getParticipantTicketIds,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import {
+  canAccessOrganization,
+  canAccessTicket,
+  isManagerRole,
+  sanitizeTicketHoursForRole,
+} from '@/lib/rbac';
 
 function formatUserLabel(u: {
   full_name?: string | null;
@@ -14,6 +26,9 @@ function formatUserLabel(u: {
 }
 
 export async function GET(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -33,7 +48,7 @@ export async function GET(req: Request) {
       status_id, organization_id, assigned_to, created_by, parent_ticket_id,
       estimated_hours, hours_actual, hours_billable, approval_status,
       is_archived, created_at, updated_at,
-      organizations(id, code, name, currency, timezone, hourly_rate),
+      organizations(id, code, name, currency, timezone),
       workflow_statuses(id, code, label, color, is_closed, sort_order),
       assignee:users!tickets_assigned_to_fkey(id, full_name, company, job_title, role, email),
       creator:users!tickets_created_by_fkey(id, full_name, company, job_title, role, email),
@@ -56,12 +71,14 @@ export async function GET(req: Request) {
     { data: orgs },
     { data: users },
     { data: modules },
+    participantTicketIds,
   ] = await Promise.all([
     query,
     supabase.from('workflow_statuses').select('id, code, label, color, sort_order, is_default, is_closed').order('sort_order'),
-    supabase.from('organizations').select('id, code, name, currency, timezone, hourly_rate').eq('is_active', true).order('name'),
+    supabase.from('organizations').select('id, code, name, currency, timezone').eq('is_active', true).order('name'),
     supabase.from('users').select('id, full_name, company, job_title, role, email, modules').eq('is_active', true).order('full_name'),
     supabase.from('sap_modules').select('code, name').eq('is_active', true).order('sort_order'),
+    getParticipantTicketIds(user.id),
   ]);
 
   if (error) {
@@ -69,6 +86,17 @@ export async function GET(req: Request) {
   }
 
   const tickets = (rows ?? [])
+    .filter((row: Record<string, unknown>) =>
+      canAccessTicket(
+        user,
+        {
+          id: String(row.id),
+          organization_id: row.organization_id ? String(row.organization_id) : null,
+          assigned_to: row.assigned_to ? String(row.assigned_to) : null,
+        },
+        participantTicketIds
+      )
+    )
     .map((row: Record<string, unknown>) => {
       const org = row.organizations as { id?: string; name?: string; currency?: string } | null;
       const st = row.workflow_statuses as { id?: string; code?: string; label?: string; color?: string; is_closed?: boolean } | null;
@@ -116,7 +144,7 @@ export async function GET(req: Request) {
         };
       });
 
-      return {
+      const baseTicket = {
         id: String(row.id),
         code: String(row.code ?? ''),
         orgId: String(row.organization_id ?? ''),
@@ -142,6 +170,8 @@ export async function GET(req: Request) {
         currency: String(org?.currency ?? 'PEN'),
         messages,
       };
+
+      return sanitizeTicketHoursForRole(baseTicket, user.role);
     })
     .filter((t) => {
       if (orgFilter !== 'ALL' && t.org !== orgFilter) return false;
@@ -155,20 +185,31 @@ export async function GET(req: Request) {
       );
     });
 
+  // Filtrar también el catálogo de carteras según permisos del usuario
+  const visibleOrgs = (orgs ?? []).filter((o) =>
+    canAccessOrganization(user, String(o.id))
+  );
+
+  // Clientes no reciben la lista completa de otros usuarios/consultores internos
+  const visibleUsers = isManagerRole(user.role)
+    ? (users ?? []).map((u) => ({ ...u, label: formatUserLabel(u) }))
+    : [];
+
   return NextResponse.json({
     ok: true,
+    currentUser: user,
     tickets,
     statuses: statuses ?? [],
-    organizations: orgs ?? [],
-    users: (users ?? []).map((u) => ({
-      ...u,
-      label: formatUserLabel(u),
-    })),
+    organizations: visibleOrgs,
+    users: visibleUsers,
     modules: modules ?? [],
   });
 }
 
 export async function POST(req: Request) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -181,7 +222,6 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: 'El título del ticket es obligatorio.' }, { status: 400 });
   }
 
-  // Resolver estado inicial, organización, creador y asignado
   const { data: openStatus } = await supabase
     .from('workflow_statuses')
     .select('id')
@@ -195,43 +235,61 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: 'No hay estados abiertos configurados.' }, { status: 400 });
   }
 
-  let organizationId = typeof body?.organizationId === 'string' && body.organizationId.trim() ? body.organizationId.trim() : '';
-  if (!organizationId) {
-    const { data: firstOrg } = await supabase.from('organizations').select('id').limit(1).single();
-    organizationId = firstOrg?.id ?? '';
-  }
+  let organizationId =
+    typeof body?.organizationId === 'string' && body.organizationId.trim()
+      ? body.organizationId.trim()
+      : '';
 
-  let createdBy = typeof body?.createdBy === 'string' && body.createdBy.trim() ? body.createdBy.trim() : '';
-  if (!createdBy) {
-    const { data: firstClient } = await supabase
-      .from('users')
-      .select('id')
-      .eq('organization_id', organizationId)
-      .limit(1)
-      .maybeSingle();
-    if (firstClient?.id) {
-      createdBy = firstClient.id;
+  if (user.role === 'client') {
+    if (!organizationId) {
+      organizationId = user.assignedOrgIds[0] ?? '';
+    }
+    if (!organizationId || !user.assignedOrgIds.includes(organizationId)) {
+      return forbiddenResponse('Solo puedes crear tickets para tu empresa asignada.');
+    }
+  } else if (!organizationId) {
+    if (user.role === 'consultant' && user.assignedOrgIds.length > 0) {
+      organizationId = user.assignedOrgIds[0];
     } else {
-      const { data: anyUser } = await supabase.from('users').select('id').limit(1).single();
-      createdBy = anyUser?.id ?? '';
+      const { data: firstOrg } = await supabase.from('organizations').select('id').limit(1).single();
+      organizationId = firstOrg?.id ?? '';
     }
   }
 
-  const assignedTo =
-    typeof body?.assignedTo === 'string' && body.assignedTo.trim() ? body.assignedTo.trim() : null;
+  if (user.role === 'consultant' && organizationId && !canAccessOrganization(user, organizationId)) {
+    return forbiddenResponse('No tienes acceso a esa cartera.');
+  }
+
+  // Nunca permitir suplantar created_by
+  const createdBy = user.id;
+
+  const assignedTo = isManagerRole(user.role)
+    ? typeof body?.assignedTo === 'string' && body.assignedTo.trim()
+      ? body.assignedTo.trim()
+      : null
+    : user.role === 'consultant'
+    ? user.id
+    : null;
+
   const ticketType = ['REQ', 'FUNC', 'GUIA'].includes(String(body?.ticketType))
     ? String(body.ticketType)
     : 'REQ';
   const priority = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(String(body?.priority))
     ? String(body.priority)
     : 'MEDIUM';
-  const moduleCode = typeof body?.moduleCode === 'string' && body.moduleCode.trim() ? body.moduleCode.trim().toUpperCase() : 'CO';
-  const estimatedHours = Number.isFinite(Number(body?.estimatedHours)) ? Math.max(0, Number(body.estimatedHours)) : 0;
+  const moduleCode =
+    typeof body?.moduleCode === 'string' && body.moduleCode.trim()
+      ? body.moduleCode.trim().toUpperCase()
+      : 'CO';
+  const estimatedHours =
+    isManagerRole(user.role) && Number.isFinite(Number(body?.estimatedHours))
+      ? Math.max(0, Number(body.estimatedHours))
+      : 0;
 
   const { data: created, error } = await supabase
     .from('tickets')
     .insert({
-      code: '', // trigger generate_ticket_code usa app_settings.ticket_prefix
+      code: '',
       title,
       description,
       ticket_type: ticketType,
@@ -262,8 +320,7 @@ export async function POST(req: Request) {
     });
   }
 
-  const participantRows = [createdBy, assignedTo]
-    .filter((id): id is string => Boolean(id))
+  const participantRows = Array.from(new Set([createdBy, assignedTo].filter((id): id is string => Boolean(id))))
     .map((uid) => ({ ticket_id: created.id, user_id: uid, added_by: createdBy }));
   if (participantRows.length > 0) {
     await supabase.from('ticket_participants').upsert(participantRows, { onConflict: 'ticket_id,user_id' });

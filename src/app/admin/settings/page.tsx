@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import { Settings, Plus, CheckCircle2, Trash2 } from 'lucide-react';
 
 interface WorkflowStatusRow {
@@ -27,7 +28,8 @@ export default function AdminSettingsPage() {
   const loadSettings = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/settings', { cache: 'no-store' });
+      const res = await authFetch('/api/settings');
+      if (!res.ok) return;
       const data = await res.json();
       if (data?.settings) {
         setCompanyName(data.settings.company_name ?? '');
@@ -50,7 +52,7 @@ export default function AdminSettingsPage() {
   };
 
   const saveBranding = async () => {
-    const res = await fetch('/api/settings', {
+    const res = await authFetch('/api/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -67,7 +69,7 @@ export default function AdminSettingsPage() {
   const addStatus = async () => {
     const trimmed = newStatus.trim();
     if (!trimmed) return;
-    const res = await fetch('/api/settings', {
+    const res = await authFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -88,7 +90,7 @@ export default function AdminSettingsPage() {
   };
 
   const toggleClosed = async (row: WorkflowStatusRow) => {
-    const res = await fetch('/api/settings', {
+    const res = await authFetch('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: row.id, is_closed: !row.is_closed }),
@@ -101,7 +103,7 @@ export default function AdminSettingsPage() {
   };
 
   const removeStatus = async (row: WorkflowStatusRow) => {
-    const res = await fetch(`/api/settings?id=${encodeURIComponent(row.id)}`, {
+    const res = await authFetch(`/api/settings?id=${encodeURIComponent(row.id)}`, {
       method: 'DELETE',
     });
     const data = await res.json();

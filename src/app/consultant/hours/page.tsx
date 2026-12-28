@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import { APPROVAL_STATUS_META, WORK_TYPE_LABELS, formatHours } from '@/lib/hours';
 import type {
   ConsultantTicketSummary,
@@ -41,7 +42,8 @@ export default function ConsultantHoursPage() {
     setLoading(true);
     try {
       const qs = activeId ? `?consultantId=${encodeURIComponent(activeId)}` : '';
-      const res = await fetch(`/api/consultant/hours${qs}`, { cache: 'no-store' });
+      const res = await authFetch(`/api/consultant/hours${qs}`);
+      if (!res.ok) return;
       const data = await res.json();
       setConsultants(data.consultants ?? []);
       if (data.consultantId && data.consultantId !== activeId) {
@@ -73,7 +75,7 @@ export default function ConsultantHoursPage() {
     setSubmitting(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/consultant/hours', {
+      const res = await authFetch('/api/consultant/hours', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -117,18 +119,24 @@ export default function ConsultantHoursPage() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <select
-              value={consultantId}
-              onChange={(e) => setConsultantId(e.target.value)}
-              aria-label="Seleccionar consultor"
-              className="text-xs px-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] max-w-[180px] sm:max-w-[260px]"
-            >
-              {consultants.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
+            {consultants.length > 1 ? (
+              <select
+                value={consultantId}
+                onChange={(e) => setConsultantId(e.target.value)}
+                aria-label="Seleccionar consultor"
+                className="text-xs px-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] max-w-[180px] sm:max-w-[260px]"
+              >
+                {consultants.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            ) : consultants[0] ? (
+              <span className="text-xs px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] max-w-[180px] sm:max-w-[280px] truncate text-[var(--text-muted)]">
+                {consultants[0].label}
+              </span>
+            ) : null}
           </div>
         </header>
 

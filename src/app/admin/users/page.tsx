@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import { Users, KeyRound, Link2, CheckCircle2, UserPlus, X } from 'lucide-react';
 
 interface UserRow {
@@ -38,7 +39,8 @@ export default function AdminUsersPage() {
   const loadUsers = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/users', { cache: 'no-store' });
+      const res = await authFetch('/api/users');
+      if (!res.ok) return;
       const data = await res.json();
       setUsers(data?.users ?? []);
     } finally {
@@ -56,7 +58,7 @@ export default function AdminUsersPage() {
   };
 
   const triggerAccess = async (userId: string, userName: string, mode: 'temp' | 'link') => {
-    const res = await fetch('/api/users', {
+    const res = await authFetch('/api/users', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, mode }),
@@ -76,7 +78,7 @@ export default function AdminUsersPage() {
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !company.trim()) return;
-    const res = await fetch('/api/users', {
+    const res = await authFetch('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

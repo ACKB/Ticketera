@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import { Sparkles, CheckCircle2 } from 'lucide-react';
 
 export default function SetupPage() {
@@ -17,8 +18,8 @@ export default function SetupPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/settings', { cache: 'no-store' })
-      .then((r) => r.json())
+    authFetch('/api/settings')
+      .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (!data?.settings) return;
         const s = data.settings;
@@ -38,7 +39,7 @@ export default function SetupPage() {
     setSaving(true);
     setError(null);
     try {
-      const res = await fetch('/api/settings', {
+      const res = await authFetch('/api/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

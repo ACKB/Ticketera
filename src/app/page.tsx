@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { FileViewerModal, type ChatAttachment } from '@/components/FileViewerModal';
+import { authFetch, type ClientUserProfile } from '@/lib/auth-client';
 import {
   Search,
   Send,
@@ -52,9 +53,9 @@ interface InboxTicket {
   assignedTo: string | null;
   consultant: string;
   updatedAt: string;
-  estimatedHours: number;
-  billableHours: number;
-  realHours: number;
+  estimatedHours?: number;
+  billableHours?: number;
+  realHours?: number;
   currency: string;
   messages: InboxMessage[];
 }
@@ -84,6 +85,7 @@ interface ModuleOption {
 }
 
 export default function InboxPage() {
+  const [currentUser, setCurrentUser] = useState<ClientUserProfile | null>(null);
   const [tickets, setTickets] = useState<InboxTicket[]>([]);
   const [statuses, setStatuses] = useState<StatusOption[]>([]);
   const [orgs, setOrgs] = useState<OrgOption[]>([]);
@@ -116,8 +118,10 @@ export default function InboxPage() {
   const loadInbox = useCallback(async (preserveId?: string) => {
     setLoading(true);
     try {
-      const res = await fetch('/api/tickets?archived=false', { cache: 'no-store' });
+      const res = await authFetch('/api/tickets?archived=false');
+      if (!res.ok) return;
       const data = await res.json();
+      if (data?.currentUser) setCurrentUser(data.currentUser);
       const loadedTickets: InboxTicket[] = data?.tickets ?? [];
       setTickets(loadedTickets);
       setStatuses(data?.statuses ?? []);
@@ -141,6 +145,9 @@ export default function InboxPage() {
     loadInbox();
   }, [loadInbox]);
 
+  const role = currentUser?.role ?? 'client';
+  const isManager = role === 'admin' || role === 'dispatcher';
+
   const filtered = tickets.filter((t) => {
     const matchesOrg = orgFilter === 'ALL' || t.org === orgFilter;
     const matchesPriority = priorityFilter === 'ALL' || t.priority === priorityFilter;
@@ -159,7 +166,16 @@ export default function InboxPage() {
 
   const consultants = users.filter((u) => ['consultant', 'admin', 'dispatcher'].includes(u.role));
 
-  const handleSend = async (uploadedAttachments?: Array<ChatAttachment & { storageProvider?: string; storagePath?: string; externalItemId?: string; webUrl?: string }>) => {
+  const handleSend = async (
+    uploadedAttachments?: Array<
+      ChatAttachment & {
+        storageProvider?: string;
+        storagePath?: string;
+        externalItemId?: string;
+        webUrl?: string;
+      }
+    >
+  ) => {
     if (!activeTicket) return;
     if (!draft.trim() && (!uploadedAttachments || uploadedAttachments.length === 0)) return;
     setSending(true);
@@ -169,7 +185,7 @@ export default function InboxPage() {
         ? 'Tarjeta /reunion creada: Jueves — Coincidencia sugerida 11:00–12:00 Perú / 13:00–14:00 Chile.'
         : draft.trim() || `Archivo adjunto: ${uploadedAttachments?.map((a) => a.name).join(', ')}`;
 
-      const res = await fetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
+      const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -190,7 +206,14 @@ export default function InboxPage() {
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     if (files.length === 0 || !activeTicket) return;
-    const uploaded: Array<ChatAttachment & { storageProvider?: string; storagePath?: string; externalItemId?: string; webUrl?: string }> = [];
+    const uploaded: Array<
+      ChatAttachment & {
+        storageProvider?: string;
+        storagePath?: string;
+        externalItemId?: string;
+        webUrl?: string;
+      }
+    > = [];
 
     for (const f of files) {
       const fd = new FormData();
@@ -218,7 +241,7 @@ export default function InboxPage() {
 
   const handlePriorityChange = async (next: Priority) => {
     if (!activeTicket) return;
-    const res = await fetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}`, {
+    const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ priority: next }),
@@ -231,8 +254,8 @@ export default function InboxPage() {
   };
 
   const handleStatusChange = async (statusId: string) => {
-    if (!activeTicket) return;
-    const res = await fetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}`, {
+    if (!activeTicket || role === 'client') return;
+    const res = await authFetch(`/api/tickets/${encodeURIComponent(activeTicket.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ statusId }),
@@ -247,7 +270,7 @@ export default function InboxPage() {
     if (!newTitle.trim()) return;
     setCreating(true);
     try {
-      const res = await fetch('/api/tickets', {
+      const res = await authFetch('/api/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -257,8 +280,7 @@ export default function InboxPage() {
           moduleCode: newModule,
           ticketType: newType,
           priority: newPriority,
-          assignedTo: newAssignedTo || null,
-          estimatedHours: Number(newEstimated) || 0,
+          ...(isManager ? { assignedTo: newAssignedTo || null, estimatedHours: Number(newEstimated) || 0 } : {}),
         }),
       });
       const data = await res.json();
@@ -285,17 +307,22 @@ export default function InboxPage() {
         >
           <div className="p-3 border-b border-[var(--border)] space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <h1 className="font-semibold text-sm">Bandeja Activa</h1>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowNewModal(true)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Nuevo
-                </button>
+              <div className="min-w-0">
+                <h1 className="font-semibold text-sm truncate">Bandeja Activa</h1>
+                {!isManager && orgs.length === 1 && (
+                  <div className="text-[11px] text-[var(--text-muted)] truncate">
+                    Cartera: <strong>{orgs[0].name}</strong>
+                  </div>
+                )}
               </div>
+              <button
+                type="button"
+                onClick={() => setShowNewModal(true)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Nuevo
+              </button>
             </div>
             <div className="flex items-center gap-1.5">
               <select
@@ -309,16 +336,18 @@ export default function InboxPage() {
                 <option value="MEDIUM">Media</option>
                 <option value="LOW">Baja</option>
               </select>
-              <select
-                value={orgFilter}
-                onChange={(e) => setOrgFilter(e.target.value)}
-                className="flex-1 text-[11px] px-1.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)]"
-              >
-                <option value="ALL">Todas carteras</option>
-                {orgs.map((o) => (
-                  <option key={o.id} value={o.name}>{o.name}</option>
-                ))}
-              </select>
+              {orgs.length > 1 && (
+                <select
+                  value={orgFilter}
+                  onChange={(e) => setOrgFilter(e.target.value)}
+                  className="flex-1 text-[11px] px-1.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)]"
+                >
+                  <option value="ALL">Todas carteras</option>
+                  {orgs.map((o) => (
+                    <option key={o.id} value={o.name}>{o.name}</option>
+                  ))}
+                </select>
+              )}
             </div>
             <div className="relative">
               <Search className="h-3.5 w-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
@@ -334,7 +363,7 @@ export default function InboxPage() {
           <div className="flex-1 overflow-y-auto divide-y divide-[var(--border)]">
             {loading && tickets.length === 0 ? (
               <div className="p-6 text-center text-xs text-[var(--text-muted)]">
-                Cargando tickets desde Supabase...
+                Cargando tickets...
               </div>
             ) : (
               filtered.map((t) => {
@@ -388,7 +417,7 @@ export default function InboxPage() {
             )}
             {!loading && filtered.length === 0 && (
               <div className="p-6 text-center text-xs text-[var(--text-muted)]">
-                No hay tickets activos con ese filtro.
+                No tienes tickets activos asignados.
               </div>
             )}
           </div>
@@ -427,18 +456,28 @@ export default function InboxPage() {
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <select
-                  value={activeTicket.statusId}
-                  onChange={(e) => handleStatusChange(e.target.value)}
-                  aria-label="Estado del ticket"
-                  className="hidden sm:block text-[11px] px-1.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] font-medium"
-                >
-                  {statuses.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
+                {role !== 'client' ? (
+                  <select
+                    value={activeTicket.statusId}
+                    onChange={(e) => handleStatusChange(e.target.value)}
+                    aria-label="Estado del ticket"
+                    className="hidden sm:block text-[11px] px-1.5 py-1 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] font-medium"
+                  >
+                    {statuses.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded-md bg-[var(--surface-muted)] font-medium">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: activeTicket.statusColor }}
+                    />
+                    {activeTicket.status}
+                  </span>
+                )}
                 <select
                   value={activeTicket.priority}
                   onChange={(e) => handlePriorityChange(e.target.value as Priority)}
@@ -452,8 +491,18 @@ export default function InboxPage() {
                 </select>
                 <div className="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--surface-muted)] text-xs whitespace-nowrap">
                   <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                  <span>Fact: <strong>{activeTicket.billableHours.toFixed(1)}h</strong></span>
-                  <span className="opacity-60">/ Real: {activeTicket.realHours.toFixed(1)}h</span>
+                  {isManager && (
+                    <>
+                      <span>Fact: <strong>{(activeTicket.billableHours ?? 0).toFixed(1)}h</strong></span>
+                      <span className="opacity-60">/ Real: {(activeTicket.realHours ?? 0).toFixed(1)}h</span>
+                    </>
+                  )}
+                  {role === 'consultant' && (
+                    <span>Mis hrs: <strong>{(activeTicket.realHours ?? 0).toFixed(1)}h</strong></span>
+                  )}
+                  {role === 'client' && (
+                    <span>Facturable: <strong>{(activeTicket.billableHours ?? 0).toFixed(1)}h</strong></span>
+                  )}
                 </div>
                 <Link
                   href={`/tickets/${activeTicket.id}`}
@@ -584,7 +633,7 @@ export default function InboxPage() {
             className="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <h2 className="font-semibold text-base">Crear nuevo ticket (Supabase)</h2>
+              <h2 className="font-semibold text-base">Crear nuevo ticket</h2>
               <button
                 type="button"
                 onClick={() => setShowNewModal(false)}
@@ -605,7 +654,12 @@ export default function InboxPage() {
               <div className="grid grid-cols-2 gap-3">
                 <label className="block space-y-1 text-xs">
                   <span className="font-medium">Cartera / Cliente</span>
-                  <select value={newOrgId} onChange={(e) => setNewOrgId(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm">
+                  <select
+                    value={newOrgId || orgs[0]?.id || ''}
+                    onChange={(e) => setNewOrgId(e.target.value)}
+                    disabled={orgs.length <= 1}
+                    className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm disabled:opacity-75"
+                  >
                     {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
                   </select>
                 </label>
@@ -634,17 +688,21 @@ export default function InboxPage() {
                     <option value="CRITICAL">Crítica</option>
                   </select>
                 </label>
-                <label className="block space-y-1 text-xs">
-                  <span className="font-medium">Consultor asignado</span>
-                  <select value={newAssignedTo} onChange={(e) => setNewAssignedTo(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm">
-                    <option value="">Sin asignar</option>
-                    {consultants.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
-                  </select>
-                </label>
-                <label className="block space-y-1 text-xs">
-                  <span className="font-medium">Horas estimadas</span>
-                  <input type="number" min={0} step={0.5} value={newEstimated} onChange={(e) => setNewEstimated(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-transparent text-sm font-mono" />
-                </label>
+                {isManager && (
+                  <>
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium">Consultor asignado</span>
+                      <select value={newAssignedTo} onChange={(e) => setNewAssignedTo(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-sm">
+                        <option value="">Sin asignar</option>
+                        {consultants.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                      </select>
+                    </label>
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-medium">Horas estimadas</span>
+                      <input type="number" min={0} step={0.5} value={newEstimated} onChange={(e) => setNewEstimated(e.target.value)} className="w-full px-2.5 py-2 rounded-lg border border-[var(--border)] bg-transparent text-sm font-mono" />
+                    </label>
+                  </>
+                )}
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-1">

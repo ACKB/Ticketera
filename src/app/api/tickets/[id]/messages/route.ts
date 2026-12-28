@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseServerClient } from '@/lib/supabase';
+import {
+  forbiddenResponse,
+  getAuthenticatedUser,
+  getParticipantTicketIds,
+  unauthorizedResponse,
+} from '@/lib/auth-server';
+import { canAccessTicket } from '@/lib/rbac';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -7,6 +14,9 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) return unauthorizedResponse();
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return NextResponse.json({ ok: false, error: 'Supabase no configurado' }, { status: 500 });
@@ -27,20 +37,35 @@ export async function POST(
   const filterCol = UUID_RE.test(id) ? 'id' : 'code';
   const filterVal = UUID_RE.test(id) ? id : id.toUpperCase();
 
-  const { data: ticket, error: ticketErr } = await supabase
-    .from('tickets')
-    .select('id, code, organization_id, assigned_to, created_by')
-    .eq(filterCol, filterVal)
-    .single();
+  const [{ data: ticket, error: ticketErr }, participantTicketIds] = await Promise.all([
+    supabase
+      .from('tickets')
+      .select('id, code, organization_id, assigned_to, created_by')
+      .eq(filterCol, filterVal)
+      .single(),
+    getParticipantTicketIds(user.id),
+  ]);
 
   if (ticketErr || !ticket) {
     return NextResponse.json({ ok: false, error: 'Ticket no encontrado.' }, { status: 404 });
   }
 
-  let senderId = typeof body?.senderId === 'string' && UUID_RE.test(body.senderId) ? body.senderId : '';
-  if (!senderId) {
-    senderId = ticket.assigned_to || ticket.created_by;
+  if (
+    !canAccessTicket(
+      user,
+      {
+        id: String(ticket.id),
+        organization_id: ticket.organization_id ? String(ticket.organization_id) : null,
+        assigned_to: ticket.assigned_to ? String(ticket.assigned_to) : null,
+      },
+      participantTicketIds
+    )
+  ) {
+    return forbiddenResponse('No puedes escribir en un ticket fuera de tu cartera o asignación.');
   }
+
+  // Usar SIEMPRE el usuario autenticado verificado por JWT
+  const senderId = user.id;
 
   const { data: insertedMsg, error: msgErr } = await supabase
     .from('ticket_messages')
@@ -82,16 +107,18 @@ export async function POST(
     if (savedAtt) savedAttachments.push(savedAtt);
   }
 
-  // Actualiza updated_at del ticket para que suba al inicio de la bandeja
   await supabase
     .from('tickets')
     .update({ updated_at: new Date().toISOString() })
     .eq('id', insertedMsg.ticket_id);
 
-  return NextResponse.json({
-    ok: true,
-    message: insertedMsg,
-    attachments: savedAttachments,
-    spawnedTicketId: insertedMsg.ticket_id !== ticket.id ? insertedMsg.ticket_id : null,
-  }, { status: 201 });
+  return NextResponse.json(
+    {
+      ok: true,
+      message: insertedMsg,
+      attachments: savedAttachments,
+      spawnedTicketId: insertedMsg.ticket_id !== ticket.id ? insertedMsg.ticket_id : null,
+    },
+    { status: 201 }
+  );
 }

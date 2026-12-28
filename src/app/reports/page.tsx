@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import {
   APPROVAL_STATUS_META,
   calculateTicketMargin,
@@ -62,7 +63,8 @@ export default function ReportsPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadRows = useCallback(async () => {
-    const res = await fetch('/api/time-entries', { cache: 'no-store' });
+    const res = await authFetch('/api/time-entries');
+    if (!res.ok) return;
     const data = await res.json();
     if (data?.tickets) {
       setRows(data.tickets as MarginRow[]);
@@ -89,7 +91,7 @@ export default function ReportsPage() {
     status: ApprovalStatus,
     overrides?: { hoursActual?: number; hoursBillable?: number; adjustmentReason?: string }
   ) => {
-    const res = await fetch('/api/time-entries', {
+    const res = await authFetch('/api/time-entries', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

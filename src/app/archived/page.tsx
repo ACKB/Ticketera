@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
+import { authFetch } from '@/lib/auth-client';
 import { Archive, Search, GitBranch, Clock, ExternalLink } from 'lucide-react';
 
 interface ArchivedTicket {
@@ -13,11 +14,12 @@ interface ArchivedTicket {
   module: string;
   type: 'REQ' | 'FUNC' | 'GUIA';
   updatedAt: string;
-  billableHours: number;
-  realHours: number;
+  billableHours?: number;
+  realHours?: number;
 }
 
 export default function ArchivedPage() {
+  const [role, setRole] = useState<'admin' | 'dispatcher' | 'consultant' | 'client'>('client');
   const [tickets, setTickets] = useState<ArchivedTicket[]>([]);
   const [orgs, setOrgs] = useState<string[]>([]);
   const [query, setQuery] = useState('');
@@ -25,14 +27,18 @@ export default function ArchivedPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch('/api/tickets?archived=true', { cache: 'no-store' })
-      .then((r) => r.json())
+    authFetch('/api/tickets?archived=true')
+      .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
+        if (!data) return;
+        if (data?.currentUser?.role) setRole(data.currentUser.role);
         setTickets(data?.tickets ?? []);
         setOrgs((data?.organizations ?? []).map((o: { name: string }) => o.name));
       })
       .finally(() => setLoading(false));
   }, []);
+
+  const isManager = role === 'admin' || role === 'dispatcher';
 
   const filtered = tickets.filter((t) => {
     const matchesOrg = orgFilter === 'ALL' || t.org === orgFilter;
@@ -83,22 +89,24 @@ export default function ArchivedPage() {
                 className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-[var(--border)] bg-[var(--surface)] focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
-            <select
-              value={orgFilter}
-              onChange={(e) => setOrgFilter(e.target.value)}
-              className="px-3 py-2 text-sm rounded-lg border border-[var(--border)] bg-[var(--surface)]"
-            >
-              <option value="ALL">Todas las carteras</option>
-              {orgs.map((name) => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
+            {orgs.length > 1 && (
+              <select
+                value={orgFilter}
+                onChange={(e) => setOrgFilter(e.target.value)}
+                className="px-3 py-2 text-sm rounded-lg border border-[var(--border)] bg-[var(--surface)]"
+              >
+                <option value="ALL">Todas las carteras</option>
+                {orgs.map((name) => (
+                  <option key={name} value={name}>{name}</option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden divide-y divide-[var(--border)]">
             {loading ? (
               <div className="p-8 text-center text-sm text-[var(--text-muted)]">
-                Cargando tickets archivados desde Supabase...
+                Cargando tickets archivados...
               </div>
             ) : (
               filtered.map((t) => (
@@ -126,8 +134,18 @@ export default function ArchivedPage() {
                   <div className="flex items-center gap-4 shrink-0 text-xs">
                     <div className="flex items-center gap-1 text-[var(--text-muted)]">
                       <Clock className="h-3.5 w-3.5" />
-                      <span>Fact: <strong>{t.billableHours.toFixed(1)}h</strong></span>
-                      <span className="opacity-60">/ Real: {t.realHours.toFixed(1)}h</span>
+                      {isManager && (
+                        <>
+                          <span>Fact: <strong>{(t.billableHours ?? 0).toFixed(1)}h</strong></span>
+                          <span className="opacity-60">/ Real: {(t.realHours ?? 0).toFixed(1)}h</span>
+                        </>
+                      )}
+                      {role === 'consultant' && (
+                        <span>Real: <strong>{(t.realHours ?? 0).toFixed(1)}h</strong></span>
+                      )}
+                      {role === 'client' && (
+                        <span>Facturable: <strong>{(t.billableHours ?? 0).toFixed(1)}h</strong></span>
+                      )}
                     </div>
                     <Link
                       href={`/tickets/${t.id}`}
@@ -142,7 +160,7 @@ export default function ArchivedPage() {
             )}
             {!loading && filtered.length === 0 && (
               <div className="p-8 text-center text-sm text-[var(--text-muted)]">
-                No se encontraron tickets archivados con ese filtro.
+                No tienes tickets archivados en tu cartera.
               </div>
             )}
           </div>
