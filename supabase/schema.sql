@@ -229,8 +229,12 @@ create table if not exists public.tickets (
   assigned_to uuid references public.users(id) on delete set null,
   created_by uuid not null references public.users(id) on delete restrict,
   parent_ticket_id uuid references public.tickets(id) on delete set null,
+  estimated_hours numeric(8,2) not null default 0 check (estimated_hours >= 0),
+  hours_actual numeric(8,2) not null default 0 check (hours_actual >= 0),
+  hours_billable numeric(8,2) not null default 0 check (hours_billable >= 0),
   billable_hours numeric(8,2) not null default 0 check (billable_hours >= 0),
   real_hours numeric(8,2) not null default 0 check (real_hours >= 0),
+  approval_status text not null default 'pending_review' check (approval_status in ('pending_review', 'approved', 'adjusted')),
   is_archived boolean not null default false,
   search_vector tsvector,
   created_at timestamptz not null default timezone('utc', now()),
@@ -241,6 +245,7 @@ create index if not exists idx_tickets_org_archived on public.tickets(organizati
 create index if not exists idx_tickets_status on public.tickets(status_id);
 create index if not exists idx_tickets_assigned on public.tickets(assigned_to);
 create index if not exists idx_tickets_parent on public.tickets(parent_ticket_id);
+create index if not exists idx_tickets_approval_status on public.tickets(approval_status);
 create index if not exists idx_tickets_search_vector_gin on public.tickets using gin(search_vector);
 
 -- Generate ticket code from app_settings.ticket_prefix if not provided
@@ -487,7 +492,8 @@ create index if not exists idx_availability_ticket_user on public.meeting_availa
 create index if not exists idx_availability_range on public.meeting_availability_slots(slot_start_utc, slot_end_utc);
 
 -- -----------------------------------------------------------------------------
--- 3.12 time_entries: Editable ONLY by admin / dispatcher
+-- 3.12 time_entries: Consultants insert own hours_actual as pending_review;
+--      ONLY admin / dispatcher edit hours_billable, approve, or adjust entries.
 -- -----------------------------------------------------------------------------
 create table if not exists public.time_entries (
   id uuid primary key default gen_random_uuid(),
@@ -495,10 +501,18 @@ create table if not exists public.time_entries (
   user_id uuid not null references public.users(id) on delete restrict,
   logged_by uuid not null references public.users(id) on delete restrict,
   entry_type public.time_entry_type not null default 'manual',
+  work_type text not null default 'analysis' check (work_type in ('analysis', 'development', 'testing', 'meeting', 'support', 'documentation')),
   raw_minutes integer not null default 0 check (raw_minutes >= 0),
+  estimated_hours numeric(8,2) not null default 0 check (estimated_hours >= 0),
+  hours_actual numeric(8,2) not null default 0 check (hours_actual >= 0),
+  hours_billable numeric(8,2) not null default 0 check (hours_billable >= 0),
   billable_hours numeric(8,2) not null default 0 check (billable_hours >= 0),
   real_hours numeric(8,2) not null default 0 check (real_hours >= 0),
+  approval_status text not null default 'pending_review' check (approval_status in ('pending_review', 'approved', 'adjusted')),
   approved boolean not null default false,
+  reviewed_by uuid references public.users(id) on delete set null,
+  reviewed_at timestamptz,
+  adjustment_reason text,
   currency text not null default 'USD',
   notes text,
   work_date date not null default current_date,
@@ -508,6 +522,7 @@ create table if not exists public.time_entries (
 
 create index if not exists idx_time_entries_ticket on public.time_entries(ticket_id);
 create index if not exists idx_time_entries_user_date on public.time_entries(user_id, work_date);
+create index if not exists idx_time_entries_approval_status on public.time_entries(approval_status);
 
 drop trigger if exists trg_time_entries_updated_at on public.time_entries;
 create trigger trg_time_entries_updated_at
@@ -610,10 +625,50 @@ create trigger trg_reply_to_closed_ticket
   for each row execute function public.handle_reply_to_closed_ticket();
 
 -- =============================================================================
--- 5. GUARD TRIGGER: Protect billable_hours & real_hours on tickets
+-- 5. GUARD & SYNC TRIGGERS: 3-value hours model & consultant privacy
 -- =============================================================================
--- Consultants and clients can NEVER modify billable_hours or real_hours directly
--- on public.tickets. Only admin / dispatcher (or service_role) may change them.
+-- Consultants and clients can NEVER modify estimated_hours, hours_billable,
+-- billable_hours, hours_actual, real_hours, or approval_status directly on
+-- public.tickets. Only admin / dispatcher (or service_role) may change them.
+
+create or replace function public.sync_ticket_hour_aliases()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_op = 'INSERT' then
+    if coalesce(new.hours_actual, 0) = 0 and coalesce(new.real_hours, 0) > 0 then
+      new.hours_actual := new.real_hours;
+    else
+      new.real_hours := coalesce(new.hours_actual, 0);
+    end if;
+
+    if coalesce(new.hours_billable, 0) = 0 and coalesce(new.billable_hours, 0) > 0 then
+      new.hours_billable := new.billable_hours;
+    else
+      new.billable_hours := coalesce(new.hours_billable, 0);
+    end if;
+  else
+    if new.hours_actual is distinct from old.hours_actual then
+      new.real_hours := new.hours_actual;
+    elsif new.real_hours is distinct from old.real_hours then
+      new.hours_actual := new.real_hours;
+    end if;
+
+    if new.hours_billable is distinct from old.hours_billable then
+      new.billable_hours := new.hours_billable;
+    elsif new.billable_hours is distinct from old.billable_hours then
+      new.hours_billable := new.billable_hours;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_tickets_sync_hour_aliases on public.tickets;
+create trigger trg_tickets_sync_hour_aliases
+  before insert or update on public.tickets
+  for each row execute function public.sync_ticket_hour_aliases();
 
 create or replace function public.protect_ticket_hours()
 returns trigger
@@ -625,10 +680,14 @@ begin
     return new;
   end if;
 
-  if (new.billable_hours is distinct from old.billable_hours
-      or new.real_hours is distinct from old.real_hours)
+  if (new.estimated_hours is distinct from old.estimated_hours
+      or new.hours_actual is distinct from old.hours_actual
+      or new.hours_billable is distinct from old.hours_billable
+      or new.billable_hours is distinct from old.billable_hours
+      or new.real_hours is distinct from old.real_hours
+      or new.approval_status is distinct from old.approval_status)
      and not public.is_admin_or_dispatcher() then
-    raise exception 'Only admin or dispatcher can modify billable_hours or real_hours on tickets';
+    raise exception 'Only admin or dispatcher can modify ticket hours or approval_status';
   end if;
 
   return new;
@@ -639,6 +698,80 @@ drop trigger if exists trg_protect_ticket_hours on public.tickets;
 create trigger trg_protect_ticket_hours
   before update on public.tickets
   for each row execute function public.protect_ticket_hours();
+
+-- Sync time_entries hour aliases & approval boolean, and enforce consultant guard
+create or replace function public.sync_and_guard_time_entry()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_op = 'INSERT' then
+    if coalesce(new.hours_actual, 0) = 0 and coalesce(new.real_hours, 0) > 0 then
+      new.hours_actual := new.real_hours;
+    else
+      new.real_hours := coalesce(new.hours_actual, 0);
+    end if;
+
+    if coalesce(new.hours_billable, 0) = 0 and coalesce(new.billable_hours, 0) > 0 then
+      new.hours_billable := new.billable_hours;
+    else
+      new.billable_hours := coalesce(new.hours_billable, 0);
+    end if;
+
+    -- Keep legacy approved boolean in sync with approval_status
+    if new.approval_status in ('approved', 'adjusted') then
+      new.approved := true;
+    elsif new.approved = true and new.approval_status = 'pending_review' then
+      new.approval_status := 'approved';
+    else
+      new.approved := false;
+    end if;
+
+    -- Consultants may ONLY log their own hours_actual as pending_review with zero billable hours
+    if auth.uid() is not null and not public.is_admin_or_dispatcher() then
+      if public.current_user_role() <> 'consultant'
+         or new.user_id <> auth.uid()
+         or new.logged_by <> auth.uid()
+         or new.approval_status <> 'pending_review'
+         or new.approved = true
+         or coalesce(new.hours_billable, 0) <> 0
+         or coalesce(new.billable_hours, 0) <> 0 then
+        raise exception 'Consultants can only submit their own pending_review hours_actual without billable hours';
+      end if;
+    end if;
+  else
+    -- UPDATE: only admin / dispatcher / service_role may modify time entries
+    if auth.uid() is not null and not public.is_admin_or_dispatcher() then
+      raise exception 'Only admin or dispatcher can modify or approve time_entries';
+    end if;
+
+    if new.hours_actual is distinct from old.hours_actual then
+      new.real_hours := new.hours_actual;
+    elsif new.real_hours is distinct from old.real_hours then
+      new.hours_actual := new.real_hours;
+    end if;
+
+    if new.hours_billable is distinct from old.hours_billable then
+      new.billable_hours := new.hours_billable;
+    elsif new.billable_hours is distinct from old.billable_hours then
+      new.hours_billable := new.billable_hours;
+    end if;
+
+    if new.approval_status is distinct from old.approval_status then
+      new.approved := new.approval_status in ('approved', 'adjusted');
+    elsif new.approved is distinct from old.approved then
+      new.approval_status := case when new.approved then 'approved' else 'pending_review' end;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_time_entries_sync_and_guard on public.time_entries;
+create trigger trg_time_entries_sync_and_guard
+  before insert or update on public.time_entries
+  for each row execute function public.sync_and_guard_time_entry();
 
 -- =============================================================================
 -- 6. ROW LEVEL SECURITY (RLS) POLICIES
@@ -803,9 +936,17 @@ create policy "availability_slots_delete_own" on public.meeting_availability_slo
   for delete to authenticated
   using (user_id = auth.uid() or public.is_admin_or_dispatcher());
 
--- time_entries: STRICT — consultants CANNOT insert, update, or delete time entries.
--- Only admin and dispatcher can manage time_entries.
--- Consultants may read their own entries; clients may read only approved entries for their org.
+-- time_entries: Consultants may read their own entries and INSERT pending_review
+-- hours_actual (with 0 billable hours) ONLY on assigned/participating tickets.
+-- ONLY admin and dispatcher can set hours_billable, approve, adjust, update, or delete.
+-- Clients may read only approved/adjusted entries for their organization.
+drop policy if exists "time_entries_select" on public.time_entries;
+drop policy if exists "time_entries_write_manager_only" on public.time_entries;
+drop policy if exists "time_entries_insert_consultant_own" on public.time_entries;
+drop policy if exists "time_entries_insert_manager" on public.time_entries;
+drop policy if exists "time_entries_update_manager" on public.time_entries;
+drop policy if exists "time_entries_delete_manager" on public.time_entries;
+
 create policy "time_entries_select" on public.time_entries
   for select to authenticated
   using (
@@ -813,7 +954,7 @@ create policy "time_entries_select" on public.time_entries
     or (public.current_user_role() = 'consultant' and user_id = auth.uid())
     or (
       public.current_user_role() = 'client'
-      and approved = true
+      and approval_status in ('approved', 'adjusted')
       and exists (
         select 1 from public.tickets t
         where t.id = time_entries.ticket_id
@@ -821,10 +962,73 @@ create policy "time_entries_select" on public.time_entries
       )
     )
   );
-create policy "time_entries_write_manager_only" on public.time_entries
-  for all to authenticated
+create policy "time_entries_insert_consultant_own" on public.time_entries
+  for insert to authenticated
+  with check (
+    public.current_user_role() = 'consultant'
+    and user_id = auth.uid()
+    and logged_by = auth.uid()
+    and approval_status = 'pending_review'
+    and approved = false
+    and coalesce(hours_billable, 0) = 0
+    and coalesce(billable_hours, 0) = 0
+    and exists (
+      select 1 from public.tickets t
+      where t.id = time_entries.ticket_id
+        and (
+          t.assigned_to = auth.uid()
+          or exists (
+            select 1 from public.ticket_participants tp
+            where tp.ticket_id = t.id and tp.user_id = auth.uid()
+          )
+        )
+    )
+  );
+create policy "time_entries_insert_manager" on public.time_entries
+  for insert to authenticated
+  with check (public.is_admin_or_dispatcher());
+create policy "time_entries_update_manager" on public.time_entries
+  for update to authenticated
   using (public.is_admin_or_dispatcher())
   with check (public.is_admin_or_dispatcher());
+create policy "time_entries_delete_manager" on public.time_entries
+  for delete to authenticated
+  using (public.is_admin_or_dispatcher());
+
+-- Consultant-safe views excluding hours_billable, client rates, and net margins
+create or replace view public.consultant_tickets
+with (security_invoker = true) as
+select
+  t.id,
+  t.code,
+  t.title,
+  t.ticket_type,
+  t.module_code,
+  t.status_id,
+  t.organization_id,
+  t.assigned_to,
+  t.estimated_hours,
+  t.hours_actual,
+  t.is_archived,
+  t.created_at,
+  t.updated_at
+from public.tickets t;
+
+create or replace view public.consultant_time_entries
+with (security_invoker = true) as
+select
+  te.id,
+  te.ticket_id,
+  te.user_id,
+  te.entry_type,
+  te.work_type,
+  te.work_date,
+  te.hours_actual,
+  te.approval_status,
+  te.notes,
+  te.created_at,
+  te.updated_at
+from public.time_entries te;
 
 -- =============================================================================
 -- 7. SEED DATA (SAP Preset)

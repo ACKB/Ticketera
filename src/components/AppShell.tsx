@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   Inbox,
+  Clock,
   Archive,
   BarChart3,
   Users,
@@ -13,12 +14,13 @@ import {
 import { PushButton } from '@/components/PushButton';
 
 const NAV_ITEMS = [
-  { href: '/', label: 'Bandeja', icon: Inbox },
-  { href: '/archived', label: 'Archivados', icon: Archive },
-  { href: '/reports', label: 'Reportes', icon: BarChart3 },
-  { href: '/admin/users', label: 'Usuarios', icon: Users },
-  { href: '/admin/settings', label: 'Ajustes', icon: Settings },
-  { href: '/setup', label: 'Setup', icon: Sparkles },
+  { href: '/', label: 'Bandeja', mobileLabel: 'Bandeja', icon: Inbox },
+  { href: '/consultant/hours', label: 'Mis Horas', mobileLabel: 'Horas', icon: Clock },
+  { href: '/archived', label: 'Archivados', mobileLabel: 'Archivo', icon: Archive },
+  { href: '/reports', label: 'Reportes', mobileLabel: 'Reportes', icon: BarChart3 },
+  { href: '/admin/users', label: 'Usuarios', mobileLabel: 'Usuarios', icon: Users },
+  { href: '/admin/settings', label: 'Ajustes', mobileLabel: 'Ajustes', icon: Settings },
+  { href: '/setup', label: 'Setup', mobileLabel: 'Setup', icon: Sparkles },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -83,22 +85,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </main>
 
       {/* Mobile Bottom Nav (PWA) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 h-14 border-t border-[var(--border)] bg-[var(--surface)] flex items-center justify-around z-50 px-1">
-        {NAV_ITEMS.slice(0, 5).map(({ href, label, icon: Icon }) => {
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 h-14 border-t border-[var(--border)] bg-[var(--surface)] flex items-center justify-around z-50 px-0.5">
+        {NAV_ITEMS.slice(0, 6).map(({ href, mobileLabel, icon: Icon }) => {
           const active =
             href === '/' ? pathname === '/' : pathname.startsWith(href);
           return (
             <Link
               key={href}
               href={href}
-              className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 rounded-md text-[10px] font-medium ${
+              className={`flex flex-col items-center justify-center gap-0.5 px-1.5 py-1 rounded-md text-[10px] font-medium ${
                 active
                   ? 'text-indigo-600 dark:text-indigo-400'
                   : 'text-[var(--text-muted)]'
               }`}
             >
               <Icon className="h-4 w-4" />
-              <span>{label}</span>
+              <span>{mobileLabel}</span>
             </Link>
           );
         })}
